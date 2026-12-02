@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-30T19:28:26.640Z",
+  "updated": "2026-12-02T02:59:14.995Z",
   "totalDownloads": 664,
   "estimatedInstalls": 150,
   "perPlatform": {
@@ -7,7 +7,7 @@
     "macos": 154,
     "linux": 291
   },
-  "updateChecks": 593,
+  "updateChecks": 595,
   "latestRelease": {
     "tag": "v2.5.2",
     "downloads": 17
