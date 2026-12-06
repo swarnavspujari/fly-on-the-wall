@@ -1,13 +1,13 @@
 {
-  "updated": "2026-12-05T15:45:37.841Z",
-  "totalDownloads": 704,
-  "estimatedInstalls": 150,
+  "updated": "2026-12-06T15:47:36.129Z",
+  "totalDownloads": 733,
+  "estimatedInstalls": 151,
   "perPlatform": {
-    "windows": 223,
+    "windows": 252,
     "macos": 186,
     "linux": 295
   },
-  "updateChecks": 603,
+  "updateChecks": 604,
   "latestRelease": {
     "tag": "v2.5.2",
     "downloads": 48
