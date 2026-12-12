@@ -243,8 +243,9 @@ pub struct PlanRequest<'a> {
     pub model_id: &'a str,
     pub threads: usize,
     pub opts: &'a TranscribeOptions,
-    /// Original recording wav to cut the speed test's sample from.
-    pub sample_src: &'a Path,
+    /// The recording's tracks to cut the speed test's sample from, in order
+    /// of preference.
+    pub sample_srcs: &'a [PathBuf],
     pub cancel: CancelFn<'a>,
 }
 
@@ -493,7 +494,7 @@ async fn speed_tests(
     if stop() {
         return None;
     }
-    let sample = match build_bench_sample(req.sample_src) {
+    let sample = match build_bench_sample(req.sample_srcs) {
         Ok(Some(s)) => s,
         Ok(None) => {
             tracing::info!("not enough speech for a GPU speed test — CPU this time");
@@ -619,31 +620,60 @@ impl Drop for BenchSample {
 
 /// Cut a speech-only 16 kHz sample from the recording: VAD the audio and
 /// stitch detected speech up to the target. Ok(None) = too little speech.
-fn build_bench_sample(src: &Path) -> Result<Option<BenchSample>, String> {
-    use fly_audio::vad::{detect_speech_spans, stitch_spans, VadConfig};
+fn build_bench_sample(srcs: &[PathBuf]) -> Result<Option<BenchSample>, String> {
+    use fly_audio::vad::stitch_spans;
 
-    let (samples, rate) = fly_audio::mix::read_audio_mono(src).map_err(|e| e.to_string())?;
-    let samples = fly_audio::mix::resample_linear(&samples, rate, 16_000);
-    let spans = detect_speech_spans(&samples, 16_000, &VadConfig::default());
-
-    let mut take = Vec::new();
-    let mut speech_ms = 0u64;
-    for span in spans {
-        take.push(span);
-        speech_ms += span.end_ms.saturating_sub(span.start_ms);
-        if speech_ms >= BENCH_SPEECH_TARGET_MS {
+    let mut best: Option<Speech> = None;
+    let mut unreadable = None;
+    for src in srcs {
+        match speech_in(src) {
+            Ok(found) => {
+                if best.as_ref().is_none_or(|b| found.ms > b.ms) {
+                    best = Some(found);
+                }
+            }
+            Err(e) => unreadable = Some(e),
+        }
+        if best
+            .as_ref()
+            .is_some_and(|b| b.ms >= BENCH_SPEECH_TARGET_MS)
+        {
             break;
         }
     }
-    if speech_ms < BENCH_MIN_SPEECH_MS {
-        return Ok(None);
-    }
-    let (chunk, _map) = stitch_spans(&samples, 16_000, &take).map_err(|e| e.to_string())?;
+    let Some(Speech { samples, spans, ms }) = best.filter(|b| b.ms >= BENCH_MIN_SPEECH_MS) else {
+        return unreadable.map_or(Ok(None), Err);
+    };
+    let (chunk, _map) = stitch_spans(&samples, 16_000, &spans).map_err(|e| e.to_string())?;
     // one benchmark at a time per app instance — pid is unique enough
     let wav =
         std::env::temp_dir().join(format!("flyonthewall-gpu-bench-{}.wav", std::process::id()));
     fly_audio::mix::write_wav_mono_16(&wav, &chunk, 16_000).map_err(|e| e.to_string())?;
-    Ok(Some(BenchSample { wav, speech_ms }))
+    Ok(Some(BenchSample { wav, speech_ms: ms }))
+}
+
+/// A track at 16 kHz, and its first speech up to [`BENCH_SPEECH_TARGET_MS`].
+struct Speech {
+    samples: Vec<f32>,
+    spans: Vec<fly_audio::vad::SpeechSpan>,
+    ms: u64,
+}
+
+fn speech_in(src: &Path) -> Result<Speech, String> {
+    use fly_audio::vad::{detect_speech_spans, VadConfig};
+
+    let (samples, rate) = fly_audio::mix::read_audio_mono(src).map_err(|e| e.to_string())?;
+    let samples = fly_audio::mix::resample_linear(&samples, rate, 16_000);
+    let mut spans = Vec::new();
+    let mut ms = 0u64;
+    for span in detect_speech_spans(&samples, 16_000, &VadConfig::default()) {
+        ms += span.end_ms.saturating_sub(span.start_ms);
+        spans.push(span);
+        if ms >= BENCH_SPEECH_TARGET_MS {
+            break;
+        }
+    }
+    Ok(Speech { samples, spans, ms })
 }
 
 #[cfg(test)]
@@ -655,6 +685,39 @@ mod tests {
         let exe = dir.join("whisper-cli.bat");
         std::fs::write(&exe, format!("@echo off\r\n{body}\r\n")).unwrap();
         exe
+    }
+
+    /// `secs` of near silence, with one-second bursts of tone in between.
+    fn track(dir: &Path, name: &str, secs: usize, talks: bool) -> PathBuf {
+        let samples: Vec<f32> = (0..secs * 16_000)
+            .map(|i| {
+                let loud = talks && (i / 16_000) % 2 == 1;
+                let level = if loud { 0.3 } else { 0.0002 };
+                level * (i as f32 * 0.17).sin()
+            })
+            .collect();
+        let path = dir.join(name);
+        fly_audio::mix::write_wav_mono_16(&path, &samples, 16_000).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_meeting_the_user_only_listened_to_still_has_a_speed_test_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let mic = track(dir.path(), "mic.wav", 40, false);
+        let system = track(dir.path(), "system.wav", 40, true);
+        let missing = dir.path().join("missing.wav");
+
+        let sample = build_bench_sample(&[mic.clone(), system.clone()]).unwrap();
+        assert!(sample.unwrap().speech_ms >= BENCH_MIN_SPEECH_MS);
+        // one bad track doesn't cost the other's sample
+        let sample = build_bench_sample(&[missing.clone(), system]).unwrap();
+        assert!(sample.is_some());
+
+        assert!(build_bench_sample(std::slice::from_ref(&mic))
+            .unwrap()
+            .is_none());
+        assert!(build_bench_sample(&[missing, mic]).is_err());
     }
 
     #[tokio::test]
