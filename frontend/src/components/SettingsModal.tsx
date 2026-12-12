@@ -43,6 +43,7 @@ import ModelsOnComputer from "./ModelsOnComputer";
 import PrivacySection from "./PrivacySection";
 import BackupRow from "./BackupRow";
 import StorageRows from "./StorageRows";
+import LiveCaptionsRow from "./LiveCaptionsRow";
 import RemindNoticeRow from "./RemindNoticeRow";
 import type { Updater } from "../updater";
 import {
@@ -1400,6 +1401,7 @@ export default function SettingsModal({
                         />
                       }
                     />
+                    <LiveCaptionsRow />
                     <RemindNoticeRow />
                   </SettingsGroup>
                 </Section>
