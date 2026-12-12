@@ -273,13 +273,9 @@ pub fn finish(app: &AppHandle, app_state: AppState) {
                 hw::detect_and_cache(&state.storage.lock().unwrap());
             })
             .await;
-            // Which GPUs there are, for Settings. Best effort: skipped while a
-            // recording runs, and every transcription looks again anyway.
+            // Which GPUs there are, for Settings.
             #[cfg(windows)]
-            {
-                let _ = crate::gpu::refresh_devices(&listing.state::<AppState>()).await;
-                let _ = listing.emit("asr:hardware", ());
-            }
+            crate::gpu::refresh_in_background(&listing);
         });
     }
     // Reclaim disk from download temp files a crashed run stranded

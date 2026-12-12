@@ -249,7 +249,10 @@ pub struct AsrSettings {
 /// so nvidia-smi only ever runs here on the very first launch — off the IPC
 /// thread — before the background warm-up (lib.rs) has landed.
 #[tauri::command]
-pub async fn get_asr_settings(state: State<'_, AppState>) -> CmdResult<AsrSettings> {
+pub async fn get_asr_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<AsrSettings> {
     let cached = {
         let storage = state.storage.lock().unwrap();
         hw::cached(&storage)
@@ -288,6 +291,14 @@ pub async fn get_asr_settings(state: State<'_, AppState>) -> CmdResult<AsrSettin
         models::WHISPER_CLI_NAMES,
     );
     let engine_managed = models::artifact(models::WHISPER_ENGINE_ID).is_some();
+    let hardware = gpu::hardware(&storage);
+    // No list yet: a recording was running at launch, when it is normally made.
+    #[cfg(windows)]
+    if hardware.detection == "pending" {
+        gpu::refresh_in_background(&app);
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 
     Ok(AsrSettings {
         tier: get("asr.tier").unwrap_or_else(|| hw_info.recommended_tier.clone()),
@@ -301,7 +312,7 @@ pub async fn get_asr_settings(state: State<'_, AppState>) -> CmdResult<AsrSettin
             .flatten()
             .is_some(),
         auto_transcribe: get("asr.auto_transcribe").as_deref() != Some("false"),
-        hardware: gpu::hardware(&storage),
+        hardware,
         #[cfg(target_os = "macos")]
         gpu_available: gpu::is_apple_silicon(),
         #[cfg(not(target_os = "macos"))]

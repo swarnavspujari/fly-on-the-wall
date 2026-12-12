@@ -33,6 +33,22 @@ pub(super) fn last_listing_failed() -> bool {
     LAST_FAILED.load(Ordering::Relaxed)
 }
 
+/// List the GPUs in the background and tell the window (`asr:hardware`). For
+/// Settings only, so it gives way: every transcription looks again anyway.
+pub fn refresh_in_background(app: &tauri::AppHandle) {
+    use tauri::{Emitter, Manager};
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        if LISTING.try_lock().is_err() || recording_active(&state) {
+            return;
+        }
+        if refresh_devices(&state).await.is_ok() || last_listing_failed() {
+            let _ = app.emit("asr:hardware", ());
+        }
+    });
+}
+
 /// List the GPUs and remember them. Never during a recording, and one that
 /// starts meanwhile ends it.
 pub async fn refresh_devices(state: &AppState) -> Result<Vec<GpuDevice>, String> {
@@ -50,7 +66,11 @@ pub async fn refresh_devices(state: &AppState) -> Result<Vec<GpuDevice>, String>
             .await
             .map(Some),
     };
-    LAST_FAILED.store(listed.is_err(), Ordering::Relaxed);
+    // cut short by a recording is not a failure: there will be another look
+    LAST_FAILED.store(
+        listed.is_err() && !recording_active(state),
+        Ordering::Relaxed,
+    );
     let listed =
         listed.inspect_err(|e| tracing::warn!(error = %e, "could not list the graphics cards"))?;
     let adapters = tauri::async_runtime::spawn_blocking(adapters)

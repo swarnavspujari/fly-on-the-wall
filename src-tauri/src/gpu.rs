@@ -28,7 +28,7 @@ mod rules;
 #[cfg(windows)]
 mod vulkan;
 #[cfg(windows)]
-pub use vulkan::{plan, refresh_devices, PlanRequest};
+pub use vulkan::{plan, refresh_devices, refresh_in_background, PlanRequest};
 
 /// Setting: `"auto"` (default), `"cpu"`, or a [`GpuDevice::id`].
 pub const DEVICE_KEY: &str = "asr.gpu_device";
