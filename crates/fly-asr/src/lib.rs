@@ -65,6 +65,16 @@ pub const REJECTED_MARKER: &str = "cloud ASR rejected the request";
 /// a user-requested abort from a real failure (no retry, no error UI).
 pub const CANCELLED_MARKER: &str = "transcription cancelled";
 
+/// Deletes a decode's temp file when the decode ends, also when it is given
+/// up halfway (its future dropped).
+pub(crate) struct TempFile(pub(crate) std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscribeOptions {
     /// BCP-47-ish language hint ("en", "de"); `None` = auto-detect.

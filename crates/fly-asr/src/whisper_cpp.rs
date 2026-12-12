@@ -85,6 +85,7 @@ impl WhisperCppEngine {
         let out_base =
             std::env::temp_dir().join(format!("flyonthewall-whisper-{}", uuid::Uuid::new_v4()));
         let wav_path = PathBuf::from(format!("{}.wav", out_base.display()));
+        let _wav = crate::TempFile(wav_path.clone());
         fly_audio::mix::write_wav_mono_16(&wav_path, samples, rate)
             .map_err(|e| AsrError::Engine(format!("write chunk wav: {e}")))?;
 
