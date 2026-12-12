@@ -26,10 +26,13 @@
                                      model row: runtime not installed, or the
                                      configured model not downloaded
      fotwMockGpu = "gpu" | "cpu" | "oom" | "failed" | "paused" | "missing" |
-                   "pending" | "none" | "mac"
+                   "pending" | "none" | "mac" | "off-download" |
+                   "off-damaged" | "off-listing" | "off-failed"
                                    → a state of Settings' "Transcription
                                      hardware" row (default: two graphics
-                                     cards, not tested yet)
+                                     cards, not tested yet); "off-…" also
+                                     shows the "made on the CPU for now"
+                                     notice
      fotwMockUpdate = "available" | "fail" → the startup update check (5 s
                                      after load) finds v2.4.0; Update now hangs
                                      in "Downloading", or fails
@@ -125,7 +128,7 @@
    ============================================================ */
 
 import MODEL_TABLE from "./localModels.table.json";
-import { type Hardware, WHISPER_ENGINE_ID } from "./types";
+import { type GpuOff, type Hardware, WHISPER_ENGINE_ID } from "./types";
 import {
   customServerHost,
   providerVendor,
@@ -781,6 +784,12 @@ function mockHardware(): Hardware {
     tests: [],
     paused: [],
     fault: null,
+    off: mockGpu?.startsWith("off-")
+      ? {
+          cause: mockGpu.slice(4) as GpuOff["cause"],
+          device: mockGpu === "off-failed" ? device_id : null,
+        }
+      : null,
   };
   if (mockGpu === "gpu" || mockGpu === "cpu") hw.tests = tested(mockGpu === "gpu");
   if (mockGpu === "oom") hw.fault = fault("oom");
@@ -791,6 +800,8 @@ function mockHardware(): Hardware {
   }
   return hw;
 }
+
+let mockGpuOffDismissed = false;
 
 // An in-app engine install (download_model "whisper-bin") flips readiness.
 let mockEngineInstalled = false;
@@ -989,7 +1000,7 @@ function setAsrSettings(u: {
   asrSettings.auto_transcribe = u.auto_transcribe;
   const hw = asrSettings.hardware;
   if (u.gpu_device !== hw.choice)
-    Object.assign(hw, { choice: u.gpu_device, fault: null, paused: [] });
+    Object.assign(hw, { choice: u.gpu_device, fault: null, paused: [], off: null });
   if (u.groq_key != null) asrSettings.has_groq_key = u.groq_key !== "";
   return null;
 }
@@ -3242,7 +3253,12 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
       // a copy, like a fresh IPC payload (the UI must not see later mutation)
       return JSON.parse(JSON.stringify(asrSettings));
     case "retest_gpu":
-      Object.assign(asrSettings.hardware, { tests: [], paused: [], fault: null });
+      Object.assign(asrSettings.hardware, { tests: [], paused: [], fault: null, off: null });
+      return null;
+    case "gpu_off_notice":
+      return mockGpuOffDismissed ? null : asrSettings.hardware.off;
+    case "dismiss_gpu_off_notice":
+      mockGpuOffDismissed = true;
       return null;
     case "set_asr_settings":
       return setAsrSettings(args.update as Parameters<typeof setAsrSettings>[0]);

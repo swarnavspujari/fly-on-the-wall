@@ -14,7 +14,7 @@ use std::future::Future;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often a running sidecar's priority is matched to the flag.
 const POLL: Duration = Duration::from_millis(500);
@@ -67,8 +67,20 @@ pub fn step_aside() -> Option<StepAside> {
 /// is up and gets its own priority back afterwards, and it is killed if the
 /// caller stops waiting for it.
 pub async fn output(cmd: &mut tokio::process::Command) -> std::io::Result<Output> {
-    let Some(flag) = step_aside() else {
-        return cmd.output().await;
+    output_within(cmd, None).await
+}
+
+/// [`output`], but a process still running after `limit` is killed
+/// (`ErrorKind::TimedOut`). Only time it could really use counts: not while
+/// the flag is up, nor while the computer slept.
+pub async fn output_within(
+    cmd: &mut tokio::process::Command,
+    limit: Option<Duration>,
+) -> std::io::Result<Output> {
+    let flag = match step_aside() {
+        Some(flag) => flag,
+        None if limit.is_none() => return cmd.output().await,
+        None => StepAside::default(),
     };
     let child = cmd
         .stdin(Stdio::null())
@@ -80,14 +92,26 @@ pub async fn output(cmd: &mut tokio::process::Command) -> std::io::Result<Output
     let done = child.wait_with_output();
     tokio::pin!(done);
     let mut lowered = false;
+    let mut used = Duration::ZERO;
     loop {
         if flag.is_set() != lowered {
             lowered = !lowered;
             process.set_lowered(lowered);
         }
+        let since = Instant::now();
         tokio::select! {
             out = &mut done => return out,
             _ = tokio::time::sleep(POLL) => {}
+        }
+        if !lowered {
+            // far longer than asked for: the computer was asleep
+            used += since.elapsed().min(POLL * 4);
+        }
+        if limit.is_some_and(|limit| used >= limit) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("still running after {} s", used.as_secs()),
+            ));
         }
     }
 }
@@ -258,6 +282,27 @@ mod tests {
         .unwrap();
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("done"));
+    }
+
+    #[tokio::test]
+    async fn a_process_past_its_limit_is_stopped() {
+        let started = Instant::now();
+        let limit = Some(Duration::from_millis(600));
+        let err = output_within(&mut slow(20), limit).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let limit = Some(Duration::from_secs(60));
+        assert!(output_within(&mut slow(0), limit).await.is_ok());
+    }
+
+    /// Lowered for a recording it may take as long as it takes.
+    #[tokio::test]
+    async fn a_lowered_process_has_no_limit() {
+        let flag = StepAside::default();
+        flag.set(true);
+        let mut cmd = slow(3);
+        let run = output_within(&mut cmd, Some(Duration::from_millis(600)));
+        assert!(with_step_aside(flag, run).await.unwrap().status.success());
     }
 
     #[cfg(windows)]

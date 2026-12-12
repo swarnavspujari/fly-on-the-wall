@@ -108,14 +108,20 @@ Transcripts › Transcription hardware chooses what transcribes
 - **Automatic** (the default) tries dedicated graphics cards, then built-in
   ones, then the CPU. The first transcription times each card against the CPU
   on ~60 s of real speech cut from that recording; the result is kept per card
-  and model, and a card is used only when it measured faster.
+  and model. Cards that measured faster than the CPU are used, the fastest first.
 - **A card by name** is always used, without the speed test.
 - **CPU only.**
 
 A card that fails hands the rest of the recording to the next in line, and
 finished parts are kept. After two failed runs in a row it is paused for up to
 a week, or until the app, the cards or the choice change ("Test again" does it
-at once). Running out of graphics memory never pauses a card.
+at once). Running out of graphics memory never pauses a card. A card that hangs
+counts as failed after two minutes plus five times the length of the audio.
+
+If `ggml-vulkan.dll` is gone (security software removes it at times), the
+Vulkan build is downloaded again, at most once a week. Whenever something is
+wrong and no card is left, the app says so once and transcribes on the CPU.
+"CPU only" never loads the graphics driver.
 
 Cards are identified by driver name, not by index. whisper-cli takes an index
 (`-dev`), but indices move, and one that doesn't exist makes it use the CPU and

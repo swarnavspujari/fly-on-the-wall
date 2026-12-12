@@ -450,10 +450,18 @@ export interface Hardware {
     device_name: string;
     model_id: string;
     kind: "oom" | "device_lost" | "init" | "other";
-    /** "gpu" = another graphics card. */
-    finished_on: "gpu" | "cpu";
+    /** "cpu", "cloud", or the id of another graphics card. */
+    finished_on: string;
     paused: boolean;
   } | null;
+  off: GpuOff | null;
+}
+
+/** Why no graphics card is left although one was wanted (gpu.rs GpuOff). */
+export interface GpuOff {
+  cause: "download" | "damaged" | "listing" | "failed";
+  /** The card's name, when it's about one. */
+  device: string | null;
 }
 
 export interface AsrSettings {

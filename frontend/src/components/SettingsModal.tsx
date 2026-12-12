@@ -248,6 +248,7 @@ export default function SettingsModal({
   const [autoMsg, setAutoMsg] = useState<string | null>(null);
   const [gpuBusy, setGpuBusy] = useState(false);
   const [gpuMsg, setGpuMsg] = useState<string | null>(null);
+  const gpuMenuRef = useRef<HTMLSpanElement>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
   const [backfillBusy, setBackfillBusy] = useState(false);
@@ -563,6 +564,8 @@ export default function SettingsModal({
   /** The next transcription tests the graphics cards again. */
   const testGpuAgain = async () => {
     if (!settings) return;
+    // The button goes away with what it reset: keep the keyboard in the row.
+    gpuMenuRef.current?.querySelector("select")?.focus();
     setGpuBusy(true);
     setGpuMsg(null);
     try {
@@ -1486,15 +1489,17 @@ export default function SettingsModal({
                                     </Button>
                                   )}
                                   {gpuRow.options.length > 0 && (
-                                    <Select
-                                      aria-label="Transcription hardware"
-                                      aria-describedby="settings-hardware-helper"
-                                      style={{ width: 250, maxWidth: "100%" }}
-                                      value={draft.gpuDevice}
-                                      disabled={gpuRow.disabled}
-                                      options={gpuRow.options}
-                                      onChange={(e) => patchDraft({ gpuDevice: e.target.value })}
-                                    />
+                                    <span ref={gpuMenuRef} style={{ maxWidth: "100%" }}>
+                                      <Select
+                                        aria-label="Transcription hardware"
+                                        aria-describedby="settings-hardware-helper"
+                                        style={{ width: 250, maxWidth: "100%" }}
+                                        value={draft.gpuDevice}
+                                        disabled={gpuRow.disabled}
+                                        options={gpuRow.options}
+                                        onChange={(e) => patchDraft({ gpuDevice: e.target.value })}
+                                      />
+                                    </span>
                                   )}
                                 </>
                               }

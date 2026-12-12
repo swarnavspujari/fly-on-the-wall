@@ -400,6 +400,18 @@ pub fn retest_gpu(state: State<'_, AppState>) -> CmdResult<()> {
     gpu::retest(&state.storage.lock().unwrap())
 }
 
+/// Why transcription is on the CPU although the GPU was wanted, if the user
+/// hasn't been told yet (the corner notice).
+#[tauri::command]
+pub fn gpu_off_notice(state: State<'_, AppState>) -> CmdResult<Option<gpu::GpuOff>> {
+    Ok(gpu::off_notice(&state.storage.lock().unwrap()))
+}
+
+#[tauri::command]
+pub fn dismiss_gpu_off_notice(state: State<'_, AppState>) -> CmdResult<()> {
+    gpu::dismiss_off_notice(&state.storage.lock().unwrap())
+}
+
 /// Pre-download an artifact from Settings (progress via `model:progress`).
 #[tauri::command]
 pub async fn download_model(app: tauri::AppHandle, id: String) -> CmdResult<String> {

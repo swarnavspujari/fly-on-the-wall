@@ -175,6 +175,8 @@ pub fn run() {
             asr_commands::get_asr_settings,
             asr_commands::set_asr_settings,
             asr_commands::retest_gpu,
+            asr_commands::gpu_off_notice,
+            asr_commands::dismiss_gpu_off_notice,
             asr_commands::download_model,
             model_cleanup::model_storage_report,
             model_cleanup::delete_model_files,

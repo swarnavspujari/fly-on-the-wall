@@ -432,6 +432,11 @@ async fn run_inner(
         .or_else(|| mixed_wav.clone())
         .expect("checked above: at least one recording file exists");
 
+    // Cooperative cancellation: the delete/cancel commands drop this meeting
+    // id into `cancel_requests` (cleared when the meeting is queued afresh);
+    // engines poll it between batches — checkpoints make the abort cheap.
+    let cancelled = || state.cancel_requests.lock().unwrap().contains(meeting_id);
+
     let asr: GuardedAsr = if let Some(engine) = asr_override {
         GuardedAsr::chain(vec![AsrTier {
             engine,
@@ -462,7 +467,7 @@ async fn run_inner(
         .await;
         match local {
             Ok((cpu_exe, model_path)) => {
-                let (locals, spillover) = local_tiers(
+                let local = local_tiers(
                     state,
                     on_stage,
                     on_model,
@@ -474,6 +479,7 @@ async fn run_inner(
                     &opts,
                     &sample_src,
                     use_gpu,
+                    &cancelled,
                 )
                 .await;
                 let mut tiers = vec![AsrTier {
@@ -483,15 +489,15 @@ async fn run_inner(
                         // a full quota window must never idle the validated
                         // local engine below — long pacer waits decode that
                         // chunk locally, then return to the cloud
-                        local_spillover: spillover,
+                        local_spillover: local.spillover,
                         finished_only: cloud_gave_up,
                         ..fly_asr::groq::GroqEngine::new(key)
                     }) as Box<dyn TranscriptionEngine>,
                     label: Some("groq"),
                     gpu_model_id: None,
                 }];
-                tiers.extend(locals);
-                GuardedAsr::chain(tiers)
+                tiers.extend(local.tiers);
+                GuardedAsr::chain(tiers).after_failures(local.gpu_failures)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "no local fallback for Groq available — cloud only");
@@ -556,7 +562,7 @@ async fn run_inner(
             },
         };
 
-        let whisper_tiers = local_tiers(
+        let whisper = local_tiers(
             state,
             on_stage,
             on_model,
@@ -568,21 +574,22 @@ async fn run_inner(
             &opts,
             &sample_src,
             use_gpu,
+            &cancelled,
         )
-        .await
-        .0;
+        .await;
         // Internal engine flag (dormant: off unless set). Parakeet leads,
         // the unchanged whisper chain stays below it as the fallback.
         let mut tiers = if use_parakeet(engine_setting.as_deref(), opts.language.as_deref()) {
-            let gpu_leads = whisper_tiers
+            let gpu_leads = whisper
+                .tiers
                 .first()
                 .is_some_and(|t| tier_kind(t) == TierKind::Gpu);
             parakeet_tiers(on_model, &data_dir, &whisper_exe, gpu_leads, threads).await
         } else {
             Vec::new()
         };
-        tiers.extend(whisper_tiers);
-        GuardedAsr::chain(tiers)
+        tiers.extend(whisper.tiers);
+        GuardedAsr::chain(tiers).after_failures(whisper.gpu_failures)
     };
 
     // ---- prepare 16 kHz mono inputs ----
@@ -642,10 +649,6 @@ async fn run_inner(
         }
     };
 
-    // Cooperative cancellation: the delete/cancel commands drop this meeting
-    // id into `cancel_requests` (cleared when the meeting is queued afresh);
-    // engines poll it between batches — checkpoints make the abort cheap.
-    let cancelled = || state.cancel_requests.lock().unwrap().contains(meeting_id);
     let capturing = || recording_active(state);
     let pin_failed_gpu = |error: Option<&String>| pin_failed_gpu(state, &asr, error);
 
@@ -1267,6 +1270,9 @@ struct GuardedAsr {
     active: std::sync::Mutex<usize>,
     /// (gpu_model_id, error) of each GPU tier that failed during this run.
     gpu_failures: std::sync::Mutex<Vec<(String, String)>>,
+    /// The last tier that decoded a batch itself, rather than finding every
+    /// one finished by an earlier run.
+    decoded: std::sync::Mutex<Option<usize>>,
     /// Failed tiers' errors across every `transcribe` call of this run
     /// (marker-neutralised, see `without_markers`) so the system-channel
     /// call still reports the cloud error from the mic-channel call.
@@ -1331,8 +1337,15 @@ impl GuardedAsr {
             tiers,
             active: std::sync::Mutex::new(0),
             gpu_failures: std::sync::Mutex::new(Vec::new()),
+            decoded: std::sync::Mutex::new(None),
             earlier_failures: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// GPUs that already failed while this run was planned.
+    fn after_failures(self, failures: Vec<(String, String)>) -> Self {
+        self.gpu_failures.lock().unwrap().extend(failures);
+        self
     }
 
     #[cfg(test)]
@@ -1359,13 +1372,21 @@ impl GuardedAsr {
     }
 
     /// Remember how the GPU tiers did: each failure once, however often this
-    /// is called in a run, and the tier that transcribed it all (`finished`).
+    /// is called in a run, and the tier that transcribed the rest of it
+    /// (`finished`), if there was anything left to decode.
     fn record_gpu_outcome(&self, storage: &fly_storage::Storage, finished: bool) {
-        let used = &self.tiers[*self.active.lock().unwrap()].gpu_model_id;
+        let active = *self.active.lock().unwrap();
+        let tier = &self.tiers[active];
+        let finished_on = match &tier.gpu_model_id {
+            Some(key) => key.rsplit_once('|').map_or(key.as_str(), |(id, _)| id),
+            None if tier.engine.is_local() => gpu::CPU,
+            None => gpu::CLOUD,
+        };
         for (key, error) in std::mem::take(&mut *self.gpu_failures.lock().unwrap()) {
-            gpu::record_runtime_failure(storage, &key, &error, used.is_some());
+            gpu::record_runtime_failure(storage, &key, &error, finished_on);
         }
-        if let (true, Some(key)) = (finished, used) {
+        let decoded = *self.decoded.lock().unwrap() == Some(active);
+        if let (true, Some(key)) = (finished && decoded, &tier.gpu_model_id) {
             gpu::record_success(storage, key);
         }
     }
@@ -1398,6 +1419,9 @@ impl GuardedAsr {
             // 0% event; letting it through would clobber the failover notice
             // just shown. Progress resumes with the first batch.
             let after_first_batch = move |p: fly_asr::TranscribeProgress| {
+                if p.decoded_now {
+                    *self.decoded.lock().unwrap() = Some(idx);
+                }
                 if !fell_over_this_call || p.done_ms > 0 {
                     on_progress(kind, p);
                 }
@@ -1430,7 +1454,7 @@ impl GuardedAsr {
             // A path the sidecar could not read says nothing about the GPU:
             // it must not pin this model to CPU for future meetings.
             if let Some(model_id) = &tier.gpu_model_id {
-                if !msg.contains(fly_sidecar::NON_ASCII_PATH_MARKER) {
+                if gpu::blames_gpu(&msg) {
                     let mut failures = self.gpu_failures.lock().unwrap();
                     failures.push((model_id.clone(), msg.clone()));
                 }
@@ -1585,6 +1609,15 @@ fn local_tier_specs(
     }
 }
 
+/// What [`local_tiers`] resolved.
+struct LocalTiers {
+    tiers: Vec<AsrTier>,
+    /// A second instance of the best engine, for the cloud tier's spillover.
+    spillover: Option<Box<dyn TranscriptionEngine>>,
+    /// (gpu_model_id, error) of GPUs that failed their speed test just now.
+    gpu_failures: Vec<(String, String)>,
+}
+
 /// Resolve the local whisper fallback chain for this machine: on Windows the
 /// benchmark-gated Vulkan build leads when approved (running the one-time
 /// speed test if there is no verdict yet), macOS runs guarded Metal, and the
@@ -1606,13 +1639,14 @@ async fn local_tiers(
     opts: &TranscribeOptions,
     sample_src: &Path,
     use_gpu: bool,
-) -> (Vec<AsrTier>, Option<Box<dyn TranscriptionEngine>>) {
+    cancel: fly_asr::CancelFn<'_>,
+) -> LocalTiers {
     let pinned_cpu = {
         let storage = state.storage.lock().unwrap();
         cpu_pinned_for_model(&storage, model_id)
     };
     #[cfg(target_os = "windows")]
-    let gpus: Vec<gpu::GpuTier> = if use_gpu {
+    let plan = if use_gpu {
         emit_stage(state, on_stage, meeting_id, "benchmarking", None);
         let notify = |detail: String| {
             emit_stage(state, on_stage, meeting_id, "benchmarking", Some(detail));
@@ -1628,16 +1662,19 @@ async fn local_tiers(
                 threads,
                 opts,
                 sample_src,
+                cancel,
             },
         )
         .await
     } else {
-        Vec::new()
+        gpu::Plan::default()
     };
+    #[cfg(target_os = "windows")]
+    let (gpus, gpu_failures, failures) = (plan.tiers, plan.failed, plan.failures);
     #[cfg(not(target_os = "windows"))]
-    let gpus: Vec<gpu::GpuTier> = {
-        let _ = (on_stage, on_model, meeting_id, opts, sample_src);
-        Vec::new()
+    let (gpus, gpu_failures): (Vec<gpu::GpuTier>, _) = {
+        let _ = (on_stage, on_model, meeting_id, opts, sample_src, cancel);
+        (Vec::new(), Vec::new())
     };
 
     // Intel Macs never get the Metal tier: the PR #37 smoke test showed
@@ -1649,34 +1686,38 @@ async fn local_tiers(
     #[cfg(target_os = "macos")]
     let use_gpu = use_gpu && gpu::is_apple_silicon();
     let specs = local_tier_specs(current_os(), gpus, &cpu_exe, model_id, use_gpu, pinned_cpu);
-    let spillover = specs.first().map(|spec| {
-        Box::new(fly_asr::whisper_cpp::WhisperCppEngine {
+    let engine = |spec: &LocalTierSpec, resume: bool| -> Box<dyn TranscriptionEngine> {
+        let engine = fly_asr::whisper_cpp::WhisperCppEngine {
             exe: spec.exe.clone(),
             model: model_path.clone(),
             threads,
             force_cpu: spec.force_cpu,
             device: spec.device.clone(),
-            resume: false,
-        }) as Box<dyn TranscriptionEngine>
-    });
+            resume,
+        };
+        #[cfg(target_os = "windows")]
+        if let (Some(device), Some(key)) = (&spec.device, &spec.gpu_pin) {
+            let (device, failures) = (device.clone(), failures.clone());
+            return Box::new(gpu::GpuEngine::new(engine, device, key, failures));
+        }
+        Box::new(engine)
+    };
+    let spillover = specs.first().map(|spec| engine(spec, false));
     let tiers = specs
         .into_iter()
         .map(|spec| AsrTier {
-            engine: Box::new(fly_asr::whisper_cpp::WhisperCppEngine {
-                exe: spec.exe,
-                model: model_path.clone(),
-                threads,
-                force_cpu: spec.force_cpu,
-                device: spec.device,
-                // completed batches survive crashes, restarts, and failovers —
-                // the CPU tier resumes exactly where a failed GPU tier stopped
-                resume: true,
-            }) as Box<dyn TranscriptionEngine>,
+            // completed batches survive crashes, restarts, and failovers —
+            // the CPU tier resumes exactly where a failed GPU tier stopped
+            engine: engine(&spec, true),
             label: spec.label,
             gpu_model_id: spec.gpu_pin,
         })
         .collect();
-    (tiers, spillover)
+    LocalTiers {
+        tiers,
+        spillover,
+        gpu_failures,
+    }
 }
 
 /// Whether a stored GPU verdict pins this machine (and model) to CPU — a
@@ -2487,7 +2528,7 @@ mod tests {
         let (engine, failed, notes) = run(Box::new(FixedLocal)).await;
         assert_eq!(engine, "whisper.cpp-vulkan");
         assert_eq!(failed.len(), 1);
-        assert!(failed["Dedicated|m"].finished_on_gpu);
+        assert_eq!(failed["Dedicated|m"].finished_on, "Built-in");
         assert_eq!(
             notes,
             ["Out of graphics memory. Continuing on the other graphics card"]
@@ -2496,8 +2537,68 @@ mod tests {
         let (engine, failed, notes) = run(Box::new(FailingLocalGpu)).await;
         assert_eq!(engine, "whisper.cpp");
         assert_eq!(failed.len(), 2);
-        assert!(!failed["Built-in|m"].finished_on_gpu);
+        assert_eq!(failed["Built-in|m"].finished_on, gpu::CPU);
         assert_eq!(notes[1], "GPU transcription failed — continuing on CPU");
+    }
+
+    /// Only a batch decoded now proves that a GPU works again, not one from a
+    /// checkpoint; and a GPU that failed its speed test is recorded with what
+    /// really finished the recording.
+    #[tokio::test]
+    async fn a_resumed_run_is_no_gpu_success() {
+        struct Progress(bool);
+        #[async_trait::async_trait]
+        impl TranscriptionEngine for Progress {
+            fn id(&self) -> &'static str {
+                "whisper.cpp"
+            }
+            fn is_local(&self) -> bool {
+                true
+            }
+            async fn transcribe(
+                &self,
+                _: &Path,
+                _: &TranscribeOptions,
+            ) -> fly_asr::Result<RawTranscript> {
+                unreachable!()
+            }
+            async fn transcribe_with_progress(
+                &self,
+                wav: &Path,
+                opts: &TranscribeOptions,
+                on_progress: fly_asr::TranscribeProgressFn<'_>,
+                _: fly_asr::CancelFn<'_>,
+            ) -> fly_asr::Result<RawTranscript> {
+                on_progress(fly_asr::TranscribeProgress {
+                    done_ms: 1,
+                    total_ms: 1,
+                    quota_wait_ms: None,
+                    decoded_now: self.0,
+                });
+                FixedLocal.transcribe(wav, opts).await
+            }
+        }
+        for decoded_now in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = fly_storage::Storage::open(dir.path()).unwrap();
+            gpu::record_runtime_failure(&storage, "Card|m", "crashed", gpu::CPU);
+            let asr = GuardedAsr::chain(vec![
+                tier(Box::new(Progress(decoded_now)), None, Some("Card|m")),
+                tier(Box::new(FixedLocal), None, None),
+            ])
+            .after_failures(vec![("Slow|m".into(), "crashed".into())]);
+            let wav = Path::new("unused.wav");
+            let opts = TranscribeOptions::default();
+            asr.transcribe(wav, &opts, &|_| {}, &|_, _| {}, &|| false, &|| false)
+                .await
+                .unwrap();
+            asr.record_gpu_outcome(&storage, true);
+            let failed: std::collections::BTreeMap<String, gpu::Failure> =
+                serde_json::from_str(&storage.get_setting(gpu::FAILURES_KEY).unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(failed.contains_key("Card|m"), !decoded_now);
+            assert_eq!(failed["Slow|m"].finished_on, "Card");
+        }
     }
 
     /// The macOS plan mirrors the old inline logic: Metal guarded by a
@@ -2531,7 +2632,7 @@ mod tests {
         let storage = fly_storage::Storage::open(dir.path()).unwrap();
 
         assert!(!cpu_pinned_for_model(&storage, "small-q5"));
-        gpu::record_runtime_failure(&storage, "small-q5", "ggml_metal_init: error", false);
+        gpu::record_runtime_failure(&storage, "small-q5", "ggml_metal_init: error", gpu::CPU);
         assert!(cpu_pinned_for_model(&storage, "small-q5"));
         // A different model invalidates the pin (same rule as gpu::plan).
         assert!(!cpu_pinned_for_model(&storage, "large-v3"));
@@ -2585,6 +2686,7 @@ mod tests {
             done_ms: done,
             total_ms: total,
             quota_wait_ms: None,
+            decoded_now: true,
         };
         assert_eq!(
             transcribe_detail(TierKind::Cloud, None, p(42, 100)),
@@ -2613,6 +2715,7 @@ mod tests {
             done_ms: 40,
             total_ms: 100,
             quota_wait_ms: Some(wait_ms),
+            decoded_now: false,
         };
         assert_eq!(
             transcribe_detail(TierKind::Cloud, None, w(180_000)),
@@ -2664,6 +2767,7 @@ mod tests {
                     done_ms: 50,
                     total_ms: 100,
                     quota_wait_ms: None,
+                    decoded_now: true,
                 });
                 Ok(RawTranscript {
                     language: None,

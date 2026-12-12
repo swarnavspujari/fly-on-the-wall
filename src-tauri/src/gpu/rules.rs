@@ -73,6 +73,8 @@ pub struct Candidates {
     pub skip_test: bool,
     /// The GPU that was chosen but isn't there.
     pub missing: Option<String>,
+    /// The first GPU left out because it is paused.
+    pub paused: Option<String>,
 }
 
 pub fn candidates(
@@ -88,10 +90,56 @@ pub fn candidates(
             None => (devices.to_vec(), false, Some(id.clone())),
         },
     };
+    let (out, devices): (Vec<_>, Vec<_>) = devices.into_iter().partition(paused);
     Candidates {
-        devices: devices.into_iter().filter(|d| !paused(d)).collect(),
+        devices,
         skip_test,
         missing,
+        paused: out.into_iter().next().map(|d| d.name),
+    }
+}
+
+/// What Automatic uses after the speed tests: the GPUs (by [`key`]) that beat
+/// the CPU, fastest first. Without a time (an older version's result) last.
+pub fn winners<T>(items: Vec<T>, key: impl Fn(&T) -> &str, tests: &Tests) -> Vec<T> {
+    let mut timed: Vec<(f64, T)> = items
+        .into_iter()
+        .filter_map(|item| {
+            let test = tests.get(key(&item)).filter(|t| t.gpu_wins)?;
+            Some((test.gpu_secs.unwrap_or(f64::INFINITY), item))
+        })
+        .collect();
+    timed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    timed.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Whisper listed no GPU although Windows knows a graphics card: its Vulkan
+/// part didn't load, or the driver is broken. That is no "there is no GPU".
+pub fn list_is_broken(listed: &[ListedDevice], adapters: &[Adapter]) -> bool {
+    listed.is_empty() && !adapters.is_empty()
+}
+
+/// Whether the damaged Vulkan build may be downloaded again now; if so, that
+/// is remembered. Security software may remove the same file every time.
+pub fn claim_repair(storage: &Storage, now: i64) -> bool {
+    let last = get(storage, REPAIRED_KEY).and_then(|at| at.parse::<i64>().ok());
+    if last.is_some_and(|at| within_pause(at, now)) {
+        return false;
+    }
+    set(storage, REPAIRED_KEY, &now.to_string()).is_ok()
+}
+
+/// Remember why no GPU is left (`None` = that's over). The same reason again
+/// is not news: it stays dismissed.
+pub fn set_off(storage: &Storage, off: Option<GpuOff>) {
+    let before = off_reason(storage);
+    match off {
+        Some(new) if before.as_ref().is_some_and(|b| b.same_as(&new)) => {}
+        Some(new) => write_json(storage, OFF_KEY, &new),
+        None if before.is_some() => {
+            let _ = set(storage, OFF_KEY, "");
+        }
+        None => {}
     }
 }
 
@@ -121,7 +169,7 @@ pub fn adopt_old_result(storage: &Storage, devices: &[GpuDevice]) {
             // It failed and was pinned for good. Pause it instead, so it gets
             // another chance.
             for _ in 0..PIN_AFTER {
-                record_failure(storage, &key, "pinned by an older version", false, now());
+                record_failure(storage, &key, "pinned by an older version", CPU, now());
             }
         }
     }
@@ -219,6 +267,72 @@ mod tests {
     }
 
     #[test]
+    fn the_fastest_winner_goes_first() {
+        let test = |gpu_wins, gpu_secs| SpeedTest {
+            gpu_wins,
+            gpu_secs,
+            cpu_secs: Some(40.0),
+        };
+        let tests = Tests::from([
+            ("slow".to_string(), test(false, Some(50.0))),
+            ("old".to_string(), test(true, None)),
+            ("ok".to_string(), test(true, Some(20.0))),
+            ("best".to_string(), test(true, Some(8.0))),
+        ]);
+        let all = vec!["old", "ok", "untested", "slow", "best"];
+        assert_eq!(winners(all, |k| k, &tests), ["best", "ok", "old"]);
+    }
+
+    #[test]
+    fn an_empty_list_beside_a_real_card_is_a_failure() {
+        let card = [adapter(RTX, 3962)];
+        assert!(list_is_broken(&[], &card));
+        assert!(!list_is_broken(&[], &[]), "a computer without one");
+        assert!(!list_is_broken(&[listed(0, IRIS, true)], &card));
+    }
+
+    #[test]
+    fn a_damaged_build_is_repaired_once_a_week_at_most() {
+        let (_dir, s) = storage();
+        assert!(claim_repair(&s, now()));
+        assert!(!claim_repair(&s, now() + 6 * DAY));
+        assert!(claim_repair(&s, now() + 8 * DAY));
+        retest(&s).unwrap();
+        assert!(claim_repair(&s, now()), "Test again allows another");
+    }
+
+    #[test]
+    fn the_same_reason_is_told_once() {
+        let off = |cause, device: &str| {
+            Some(GpuOff {
+                cause,
+                device: Some(device.into()),
+                seen: false,
+            })
+        };
+        let (_dir, s) = storage();
+        let due = || off_notice(&s).map(|o| o.cause);
+        assert_eq!(due(), None);
+        set_off(&s, off(OffCause::Failed, RTX));
+        assert_eq!(due(), Some(OffCause::Failed));
+        dismiss_off_notice(&s).unwrap();
+        set_off(&s, off(OffCause::Failed, RTX));
+        assert_eq!(due(), None, "the next meeting, the same reason");
+        assert!(
+            listed_hardware(&s, false).off.is_some(),
+            "still in Settings"
+        );
+        set_off(&s, off(OffCause::Listing, RTX));
+        assert_eq!(due(), Some(OffCause::Listing), "another reason");
+        dismiss_off_notice(&s).unwrap();
+        set_off(&s, None);
+        set_off(&s, off(OffCause::Listing, RTX));
+        assert_eq!(due(), Some(OffCause::Listing), "it worked in between");
+        set_choice(&s, &Choice::Cpu).unwrap();
+        assert_eq!(due(), None);
+    }
+
+    #[test]
     fn candidates_follow_the_choice() {
         let all = laptop();
         let none = |_: &GpuDevice| false;
@@ -241,6 +355,7 @@ mod tests {
         // a paused GPU leaves the chain, the next one moves up
         let paused = candidates(&Choice::Auto, &all, &|d| d.id == RTX);
         assert_eq!(names(&paused.devices), [IRIS]);
+        assert_eq!(paused.paused.as_deref(), Some(RTX));
     }
 
     #[test]
@@ -322,13 +437,13 @@ mod tests {
     fn running_out_of_memory_never_pauses() {
         let (_dir, s) = with_devices(&laptop());
         for _ in 0..5 {
-            record_runtime_failure(&s, &key(RTX, MODEL), "ErrorOutOfDeviceMemory", true);
+            record_runtime_failure(&s, &key(RTX, MODEL), "ErrorOutOfDeviceMemory", IRIS);
         }
         assert!(!is_paused(&s, &laptop(), RTX, MODEL));
         let shown = listed_hardware(&s, false).fault.unwrap();
         assert_eq!(shown.kind, GpuFault::Oom);
         assert_eq!(shown.device_name, RTX);
-        assert_eq!(shown.finished_on, "gpu");
+        assert_eq!(shown.finished_on, IRIS);
         assert!(!shown.paused);
     }
 
@@ -336,13 +451,13 @@ mod tests {
     fn two_failures_in_a_row_pause_and_a_success_clears() {
         let (_dir, s) = with_devices(&laptop());
         let k = key(RTX, MODEL);
-        record_runtime_failure(&s, &k, "crashed", false);
+        record_runtime_failure(&s, &k, "crashed", CPU);
         assert!(!is_paused(&s, &laptop(), RTX, MODEL));
         record_success(&s, &k);
         assert!(listed_hardware(&s, false).fault.is_none());
-        record_runtime_failure(&s, &k, "crashed", false);
+        record_runtime_failure(&s, &k, "crashed", CPU);
         assert!(!is_paused(&s, &laptop(), RTX, MODEL), "not in a row");
-        record_runtime_failure(&s, &k, "crashed", false);
+        record_runtime_failure(&s, &k, "crashed", CPU);
         assert!(is_paused(&s, &laptop(), RTX, MODEL));
         assert!(!is_paused(&s, &laptop(), IRIS, MODEL));
         let shown = listed_hardware(&s, false);
@@ -356,8 +471,8 @@ mod tests {
         let (_dir, s) = with_devices(&devices);
         let k = key(RTX, MODEL);
         let start = now() - 8 * DAY;
-        record_failure(&s, &k, "crashed", false, start);
-        record_failure(&s, &k, "crashed", false, start);
+        record_failure(&s, &k, "crashed", CPU, start);
+        record_failure(&s, &k, "crashed", CPU, start);
         let f = failures(&s).remove(&k).unwrap();
         let ids_now = ids(&devices);
         assert!(f.pinned(start + 6 * DAY, &ids_now));
@@ -376,7 +491,7 @@ mod tests {
         );
 
         // the next failure starts counting from one again
-        record_failure(&s, &k, "crashed", false, now());
+        record_failure(&s, &k, "crashed", CPU, now());
         assert!(!is_paused(&s, &devices, RTX, MODEL));
     }
 
@@ -386,8 +501,8 @@ mod tests {
         let (_dir, s) = with_devices(&devices);
         let k = key(RTX, MODEL);
         let pause = || {
-            record_runtime_failure(&s, &k, "crashed", false);
-            record_runtime_failure(&s, &k, "crashed", false);
+            record_runtime_failure(&s, &k, "crashed", CPU);
+            record_runtime_failure(&s, &k, "crashed", CPU);
             assert!(is_paused(&s, &devices, RTX, MODEL));
         };
         pause();
@@ -419,9 +534,9 @@ mod tests {
     fn long_non_english_errors_are_safe_to_store() {
         let (_dir, s) = storage();
         let error = "é".repeat(1000);
-        record_runtime_failure(&s, MODEL, &error, false);
+        record_runtime_failure(&s, MODEL, &error, CPU);
         assert_eq!(stored(&s).unwrap().verdict, "cpu");
-        record_runtime_failure(&s, &key(RTX, MODEL), &error, false);
+        record_runtime_failure(&s, &key(RTX, MODEL), &error, CPU);
         assert_eq!(failures(&s).len(), 1);
     }
 }

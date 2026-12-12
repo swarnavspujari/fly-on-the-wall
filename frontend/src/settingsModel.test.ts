@@ -32,6 +32,7 @@ const hardware = (p: Partial<Hardware> = {}): Hardware => ({
   tests: [],
   paused: [],
   fault: null,
+  off: null,
   ...p,
 });
 
@@ -388,8 +389,9 @@ describe("the Transcription hardware row", () => {
       "The last transcript ran out of graphics memory, so the CPU finished it. Close other apps before the next one, or choose Fast quality.",
     );
     expect(row({ fault: fault({ kind: "oom" }) }, "auto", true).helper).not.toContain("Fast");
-    expect(row({ fault: fault({ finished_on: "gpu" }) })).toMatchObject({
-      helper: `${RTX} couldn't finish the last transcript, so the other graphics card did.`,
+    expect(row({ fault: fault({ finished_on: "cloud" }) }).helper).toContain("so Groq did.");
+    expect(row({ fault: fault({ finished_on: IRIS }) })).toMatchObject({
+      helper: `${RTX} couldn't finish the last transcript, so ${IRIS} did.`,
       tone: "warning",
       testAgain: true,
     });
@@ -399,6 +401,28 @@ describe("the Transcription hardware row", () => {
     });
     expect(paused.helper).toContain(`Using ${IRIS} meanwhile.`);
     expect(paused.testAgain).toBe(true);
+  });
+
+  it("names the fastest card, not the first", () => {
+    expect(row({ tests: [test(RTX, true, 20), test(IRIS, true, 9)] }).helper).toContain(
+      `Using ${IRIS}. Speed test: graphics card 9 s`,
+    );
+  });
+
+  it("says why no card is used, with or without a list", () => {
+    const off = { cause: "listing" as const, device: null };
+    const tests = [test(RTX, true)];
+    for (const p of [
+      { off, tests },
+      { off, devices: [] },
+    ])
+      expect(row(p)).toMatchObject({
+        helper: "Using the CPU. The graphics card didn't respond.",
+        tone: "warning",
+        testAgain: true,
+      });
+    // it was about the saved choice
+    expect(row({ off }, "cpu").helper).toContain("Slower");
   });
 
   it("shows no menu when there is nothing to choose", () => {

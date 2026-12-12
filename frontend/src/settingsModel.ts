@@ -6,6 +6,7 @@ import type {
   AsrSettings,
   AsrSettingsUpdate,
   GpuDevice,
+  GpuOff,
   Hardware,
   LlmSettings,
   ModelStatus,
@@ -201,6 +202,20 @@ export interface HardwareRow {
   disabled: boolean;
 }
 
+/** Why transcription is on the CPU, in one sentence. */
+export function gpuOffReason(off: GpuOff): string {
+  switch (off.cause) {
+    case "download":
+      return "The speech engine for the graphics card couldn't be downloaded. The next transcript tries again.";
+    case "damaged":
+      return "A file the speech engine needs for the graphics card is missing. Security software may have removed it.";
+    case "listing":
+      return "The graphics card didn't respond.";
+    case "failed":
+      return `${off.device ?? "The graphics card"} failed.`;
+  }
+}
+
 /** Two cards of the same name get " 1" and " 2". */
 export function gpuLabel(d: GpuDevice, devices: GpuDevice[]): string {
   const same = devices.filter((o) => o.name === d.name);
@@ -257,14 +272,18 @@ export function hardwareRow(
     const menu = known ? options : [...options, { value: choice, label: choice }];
     return row("Looking for graphics cards…", { options: menu, disabled: true });
   }
-  if (devices.length === 0 && known)
+  if (devices.length === 0 && known && !hw.off)
     return row("No graphics card found, so transcripts are made on the CPU.");
 
   const testOf = (id: string) => hw.tests.find((t) => t.device_id === id && t.model_id === modelId);
   const isPaused = (id: string) =>
     hw.paused.some((p) => p.device_id === id && p.model_id === modelId);
-  // What Automatic uses: the first card that isn't paused or slower.
-  const pick = devices.find((d) => !isPaused(d.id) && testOf(d.id)?.gpu_wins !== false);
+  // What Automatic uses: of the cards that aren't paused or slower than the
+  // CPU, the fastest (untimed ones keep their order, last).
+  const secs = (d: GpuDevice) => testOf(d.id)?.gpu_secs ?? Number.MAX_VALUE;
+  const pick = devices
+    .filter((d) => !isPaused(d.id) && testOf(d.id)?.gpu_wins !== false)
+    .sort((a, b) => secs(a) - secs(b))[0] as GpuDevice | undefined;
   const pickName = pick ? gpuLabel(pick, devices) : "the CPU";
   if (!known)
     return row(`${choice} isn't available. Using ${pickName} until it's back.`, {
@@ -272,6 +291,14 @@ export function hardwareRow(
       options,
     });
   if (choice === "cpu") return row(cpuHelper, { options });
+
+  // Nothing works right now, whichever card it would be.
+  if (hw.off && hw.off.cause !== "failed" && choice === hw.choice)
+    return row(`Using the CPU. ${gpuOffReason(hw.off)}`, {
+      tone: "warning",
+      options,
+      testAgain: true,
+    });
 
   // A failure belongs to the saved choice: changing it starts afresh.
   const fault = hw.fault;
@@ -283,7 +310,15 @@ export function hardwareRow(
   ) {
     const device = devices.find((d) => d.id === fault.device_id);
     const name = device ? gpuLabel(device, devices) : fault.device_name;
-    const finisher = fault.finished_on === "gpu" ? "the other graphics card" : "the CPU";
+    const other = devices.find((d) => d.id === fault.finished_on);
+    const finisher =
+      fault.finished_on === "cpu"
+        ? "the CPU"
+        : fault.finished_on === "cloud"
+          ? "Groq"
+          : other
+            ? gpuLabel(other, devices)
+            : fault.finished_on;
     if (fault.kind === "oom")
       return row(
         `The last transcript ran out of graphics memory, so ${finisher} finished it. ` +

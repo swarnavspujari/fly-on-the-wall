@@ -8,12 +8,29 @@
 //! index plus the name it had when listed, and every run's output is checked
 //! against both.
 
+use std::time::Duration;
+
 /// Limits the GPUs ggml shows, and renumbers them. Always removed from the
 /// child's environment: the choice is made here, from the full list.
 pub const VISIBLE_DEVICES_VAR: &str = "GGML_VK_VISIBLE_DEVICES";
 
 /// Start of the error for a GPU run that didn't run on the chosen GPU.
 pub const GPU_NOT_USED_MARKER: &str = "whisper did not use the chosen graphics card";
+
+/// Start of the error when the chosen GPU couldn't be found again after
+/// another one failed. Says nothing about the GPU itself.
+pub const GPU_GONE_MARKER: &str = "the graphics card isn't listed any more";
+
+/// What one GPU run may take beyond the audio: loading the model, and the
+/// first time on a computer compiling the shaders (about 20 s was measured).
+const RUN_STARTUP: Duration = Duration::from_secs(120);
+/// ...and per second of audio. Built-in graphics need well under one.
+const RUN_PER_AUDIO: u32 = 5;
+
+/// When a GPU run over `audio` has hung rather than being slow.
+pub fn run_limit(audio: Duration) -> Duration {
+    RUN_STARTUP + audio * RUN_PER_AUDIO
+}
 
 /// The GPU a [`crate::whisper_cpp::WhisperCppEngine`] must decode on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +252,13 @@ mod tests {
             .get_envs()
             .find(|(k, _)| *k == std::ffi::OsStr::new(VISIBLE_DEVICES_VAR));
         assert_eq!(var.map(|(_, v)| v), Some(None), "explicitly removed");
+    }
+
+    #[test]
+    fn a_run_may_be_slow_but_not_endless() {
+        let batch = Duration::from_secs(120);
+        assert_eq!(run_limit(batch), Duration::from_secs(720));
+        assert!(run_limit(Duration::ZERO) >= Duration::from_secs(60));
     }
 
     #[test]

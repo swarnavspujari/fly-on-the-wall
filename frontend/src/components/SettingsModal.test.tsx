@@ -433,6 +433,20 @@ describe("Settings overlay", () => {
     expect((await api.getAsrSettings()).hardware.choice).toBe("auto");
   });
 
+  it("keeps the keyboard in the hardware row after Test again", async () => {
+    const saved = await api.getAsrSettings();
+    const off = { cause: "listing" as const, device: null };
+    const failed = { ...saved, hardware: { ...saved.hardware, off } };
+    const spy = vi.spyOn(api, "getAsrSettings").mockResolvedValue(failed);
+    await open({ initialFocus: "engine" });
+    const button = byText("button", "Test again")! as HTMLButtonElement;
+    button.focus();
+    spy.mockRestore();
+    await click(button);
+    expect(byText("button", "Test again")).toBeFalsy();
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Transcription hardware");
+  });
+
   it("deep link 'engine' opens Transcripts › More options at the models list", async () => {
     await open({ initialFocus: "engine" });
     const row = $("#settings-row-engine")!;

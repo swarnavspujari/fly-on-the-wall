@@ -49,6 +49,8 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `get_asr_settings` | none | `Result<AsrSettings, String>` (tier, model, Groq, `hardware` (GPU choice, list, speed tests, failures), computer, models, engine installed or managed) | `ui-settings` (`SettingsModal.tsx:340`, `:347`), via `api.getAsrSettings` |
 | `set_asr_settings` | `update: AsrSettingsUpdate { tier, model_id, use_groq, max_quality, auto_transcribe, gpu_device, groq_key: Option<String> }` | `Result<(), String>` | `ui-settings` (`SettingsModal.tsx:484`, `:501`), via `api.setAsrSettings` |
 | `retest_gpu` | none | `Result<(), String>`; forgets the GPUs' speed tests and failures | `ui-settings` "Test again", via `api.retestGpu` |
+| `gpu_off_notice` | none | `Result<Option<GpuOff { cause, device, seen }>, String>`: why transcription is on the CPU although a GPU was wanted, until dismissed | `ui-notices` (`GpuOffNotice.tsx`), via `api.gpuOffNotice` |
+| `dismiss_gpu_off_notice` | none | `Result<(), String>` | `ui-notices` (`GpuOffNotice.tsx`), via `api.dismissGpuOffNotice` |
 
 ### Events
 | Event | Emits / listens | Payload | Counterpart |
@@ -84,7 +86,7 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `asr.auto_transcribe` | R (`asr_commands.rs:305`)/W | No | the frontend calls `transcribe_meeting` on stop when true |
 | `asr.language` | R only (`pipeline.rs:234`) | No | `auto` or a language code; unset means `en`. **No command writes it** (searched `src-tauri/src` and `frontend/src`), so the app always transcribes as English |
 | `asr.gpu_device`, `asr.use_gpu` (`gpu::choice`) | R/W | No | which GPU, Automatic or CPU only; see [app-models-gpu](app-models-gpu.md) |
-| `asr.gpu_failures`, `asr.gpu_tests` | W via `GuardedAsr::record_gpu_outcome` after a run, and the speed test in `gpu::plan` | No | per GPU and model |
+| `asr.gpu_failures`, `asr.gpu_tests` | W via `GuardedAsr::record_gpu_outcome` after a run (speed-test failures too), and the speed test in `gpu::plan` | No | per GPU and model |
 | `asr.gpu_bench` (`gpu::BENCH_KEY`) | R; W via `gpu::record_runtime_failure` on macOS | No | a failed model is pinned to the CPU |
 | `hw.cache` (`hw::CACHE_KEY`) | R/W (`asr_commands.rs:255-271`) | No | cached hardware profile |
 | `asr.engine` (`pipeline::ENGINE_SETTING_KEY`) | R only (`run_with`) | No | Internal engine selector (#86). `parakeet` leads with Parakeet tiers on the fully local path, for English only. No Settings row and no command writes it; the harness and hardware tests set it. The environment variable `FLYONTHEWALL_ASR_ENGINE` wins over it. |
@@ -140,7 +142,7 @@ Engine routing (`pipeline.rs:319-451`, `pipeline.rs:1138-1307`):
 |---|---|
 | Groq allowed and key stored | Groq (resume, local spillover = best local tier) → local tiers below. If the local model can't be ensured, Groq runs alone. |
 | Groq on but no key, or Keep local | local tiers, with a visible notice |
-| Windows, Automatic | `whisper.cpp-vulkan` on each GPU that beat the CPU, dedicated first → CPU build |
+| Windows, Automatic | `whisper.cpp-vulkan` on each GPU that beat the CPU, fastest first → CPU build |
 | Windows, a named GPU | `whisper.cpp-vulkan` on that GPU → CPU build |
 | Apple Silicon + GPU on + not pinned | `whisper.cpp-metal` → forced CPU |
 | otherwise | CPU (`-ng` when the GPU switch is off) |
