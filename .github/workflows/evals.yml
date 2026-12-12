@@ -138,7 +138,7 @@ jobs:
         if: steps.gate.outputs.run != 'true'
         run: echo "No change to evals/ or the crates it measures; the evals were not run." | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.gate.outputs.run == 'true'
         with:
           toolchain: stable
