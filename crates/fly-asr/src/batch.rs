@@ -28,6 +28,11 @@ pub const MAX_BATCH_SPEECH_MS: u64 = 120_000;
 /// ([`transcribe_in_pieces`]): whisper detects a language once per file, from
 /// its first 30 s.
 pub const MAX_PIECE_SPEECH_MS: u64 = 28_000;
+/// A piece with this much speech ends at the next pause instead of filling up:
+/// plenty to tell a language by, and a pause is where the next speaker, and
+/// the next language, starts. (Filling up put an English reply in the piece of
+/// the Hindi before it, and lost it.)
+const ENOUGH_PIECE_SPEECH_MS: u64 = 15_000;
 
 /// What one `decode` covers: the pieces of speech that make up one batch.
 /// Each piece is stitched, normalized and decoded on its own.
@@ -131,9 +136,21 @@ where
 /// there are any, and group them into batches of the usual size.
 fn plan_pieces(spans: &[SpeechSpan], samples: &[f32], rate: u32) -> Vec<Batch> {
     let spans = split_long_spans(spans, samples, rate, MAX_PIECE_SPEECH_MS);
+    let mut pieces: Vec<Vec<SpeechSpan>> = Vec::new();
+    for span in spans {
+        match pieces.last_mut() {
+            Some(piece)
+                if speech_ms(piece) < ENOUGH_PIECE_SPEECH_MS
+                    && speech_ms(piece) + speech_ms(&[span]) <= MAX_PIECE_SPEECH_MS =>
+            {
+                piece.push(span)
+            }
+            _ => pieces.push(vec![span]),
+        }
+    }
     let mut batches: Vec<Batch> = Vec::new();
     let mut in_last = 0;
-    for piece in plan_batches(&spans, MAX_PIECE_SPEECH_MS) {
+    for piece in pieces {
         let ms = speech_ms(&piece);
         match batches.last_mut() {
             Some(last) if in_last + ms <= MAX_BATCH_SPEECH_MS => last.push(piece),
@@ -403,8 +420,8 @@ mod tests {
         let samples = vec![0.5f32; 16 * 200_000];
         let spans = [
             span(0, 10_000),
-            span(12_000, 27_000),
-            span(30_000, 36_000),
+            span(12_000, 18_000),
+            span(30_000, 34_000),
             span(40_000, 190_000),
         ];
         let batches = plan_pieces(&spans, &samples, 16_000);
@@ -413,12 +430,13 @@ mod tests {
             assert!(batch.iter().map(|p| speech_ms(p)).sum::<u64>() <= MAX_BATCH_SPEECH_MS);
             assert!(batch.iter().all(|p| speech_ms(p) <= MAX_PIECE_SPEECH_MS));
         }
-        // the cut is at the pause that fits, not in the middle of speech
+        // 16 s of speech, then a pause: the next 4 s would fit, but start afresh
         assert_eq!(batches[0][0], spans[..2]);
+        assert_eq!(batches[0][1][0], spans[2]);
         let flat: Vec<_> = batches.iter().flatten().flatten().collect();
         assert_eq!(
             flat.iter().map(|s| s.end_ms - s.start_ms).sum::<u64>(),
-            181_000
+            170_000
         );
         assert!(flat.windows(2).all(|w| w[0].end_ms <= w[1].start_ms));
         assert!(plan_pieces(&[], &samples, 16_000).is_empty());
