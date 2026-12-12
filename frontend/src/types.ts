@@ -418,12 +418,50 @@ export interface DeleteOutcome {
   report: ModelStorageReport;
 }
 
-export interface GpuBench {
-  verdict: string; // "gpu" | "cpu"
-  reason: string;
-  gpu_secs: number | null;
-  cpu_secs: number | null;
-  model_id: string;
+/** One graphics card (gpu.rs GpuDevice). `id` is what the choice saves. */
+export interface GpuDevice {
+  id: string;
+  name: string;
+  kind: "dedicated" | "built_in";
+  memory_mb: number | null;
+}
+
+/** Everything the "Transcription hardware" row shows (gpu.rs Hardware). */
+export interface Hardware {
+  /** "auto", "cpu" or a device id. */
+  choice: string;
+  /** GPUs are listed and timed (Windows). Elsewhere: Automatic or CPU only. */
+  lists_devices: boolean;
+  detection: "pending" | "ready" | "failed";
+  /** In the order Automatic tries them. */
+  devices: GpuDevice[];
+  tests: {
+    device_id: string;
+    model_id: string;
+    gpu_wins: boolean;
+    gpu_secs: number | null;
+    cpu_secs: number | null;
+  }[];
+  /** GPUs left out for a while, after failing twice in a row. */
+  paused: { device_id: string; model_id: string }[];
+  /** The latest failure that no success has followed. */
+  fault: {
+    device_id: string;
+    device_name: string;
+    model_id: string;
+    kind: "oom" | "device_lost" | "init" | "other";
+    /** "cpu", "cloud", or the id of another graphics card. */
+    finished_on: string;
+    paused: boolean;
+  } | null;
+  off: GpuOff | null;
+}
+
+/** Why no graphics card is left although one was wanted (gpu.rs GpuOff). */
+export interface GpuOff {
+  cause: "download" | "damaged" | "listing" | "failed";
+  /** The card's name, when it's about one. */
+  device: string | null;
 }
 
 export interface AsrSettings {
@@ -433,11 +471,10 @@ export interface AsrSettings {
   max_quality: boolean;
   has_groq_key: boolean;
   auto_transcribe: boolean;
-  use_gpu: boolean;
+  hardware: Hardware;
   /** GPU transcription is possible on this machine at all — false on Intel
-   *  Macs, where the toggle renders as unavailable. */
+   *  Macs, where the hardware row has no menu. */
   gpu_available: boolean;
-  gpu_bench: GpuBench | null;
   hw: HwInfo;
   models: ModelStatus[];
   /** whisper-cli engine is resolvable now (managed install or on PATH).
@@ -454,7 +491,8 @@ export interface AsrSettingsUpdate {
   use_groq: boolean;
   max_quality: boolean;
   auto_transcribe: boolean;
-  use_gpu: boolean;
+  /** "auto", "cpu" or the id of a listed GPU. */
+  gpu_device: string;
   groq_key: string | null;
 }
 

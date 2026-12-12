@@ -46,6 +46,7 @@ import type {
   AsrSettings,
   AsrSettingsUpdate,
   Folder,
+  GpuOff,
   LlmSettings,
   LlmSettingsUpdate,
   CutOffMeetings,
@@ -213,6 +214,10 @@ export const api = {
   // ASR settings & models
   getAsrSettings: () => invoke<AsrSettings>("get_asr_settings"),
   setAsrSettings: (update: AsrSettingsUpdate) => invoke<void>("set_asr_settings", { update }),
+  /** "Test again": forget the GPUs' speed tests and failures. */
+  retestGpu: () => invoke<void>("retest_gpu"),
+  gpuOffNotice: () => invoke<GpuOff | null>("gpu_off_notice"),
+  dismissGpuOffNotice: () => invoke<void>("dismiss_gpu_off_notice"),
   downloadModel: (id: string) => invoke<string>("download_model", { id }),
   modelStorageReport: () => invoke<ModelStorageReport>("model_storage_report"),
   /** Per-row Delete sends one id; Free up sends everything its confirm listed.

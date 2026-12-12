@@ -2172,6 +2172,13 @@ fn run_pipeline(rec_dir: &Path, run: &RunOpts) -> Option<RunOutput> {
     )
     .unwrap();
 
+    // needs the storage lock itself, so before the block below holds it
+    let first_gpu = if run.gpu_on() {
+        first_gpu(&state)
+    } else {
+        String::new()
+    };
+
     let (meeting_id, audio_ms) = {
         let storage = state.storage.lock().unwrap();
         storage.set_setting("asr.tier", "light").unwrap();
@@ -2188,8 +2195,8 @@ fn run_pipeline(rec_dir: &Path, run: &RunOpts) -> Option<RunOutput> {
                 .unwrap();
         }
         // Deterministic engine selection: CPU by default. FLYONTHEWALL_HARNESS_GPU=1
-        // forces the Vulkan build (verdict pre-seeded so no benchmark runs;
-        // pick the GPU with GGML_VK_VISIBLE_DEVICES). FLYONTHEWALL_HARNESS_GPU=bench
+        // forces the Vulkan build on the first GPU Automatic would try (chosen
+        // by name, so no benchmark runs). FLYONTHEWALL_HARNESS_GPU=bench
         // enables GPU with NO verdict, exercising the real in-pipeline
         // benchmark + gate exactly as a user's machine would.
         match run.gpu.as_deref() {
@@ -2197,15 +2204,8 @@ fn run_pipeline(rec_dir: &Path, run: &RunOpts) -> Option<RunOutput> {
                 storage.set_setting("asr.use_gpu", "true").unwrap();
             }
             Some(_) => {
-                storage.set_setting("asr.use_gpu", "true").unwrap();
-                storage
-                    .set_setting(
-                        "asr.gpu_bench",
-                        &format!(
-                            r#"{{"verdict":"gpu","reason":"forced by accuracy_harness","gpu_secs":null,"cpu_secs":null,"model_id":"{model}"}}"#
-                        ),
-                    )
-                    .unwrap();
+                let choice = fly_app_lib::gpu::Choice::parse(&first_gpu);
+                fly_app_lib::gpu::set_choice(&storage, &choice).unwrap();
             }
             None => {
                 storage.set_setting("asr.use_gpu", "false").unwrap();
@@ -3123,6 +3123,21 @@ fn compare_results(dir: &Path) {
 // ---------------------------------------------------------------------------
 // Unit tests (not #[ignore]d — pure parsing/scoring math, no artifacts)
 // ---------------------------------------------------------------------------
+
+/// The GPU Automatic would try first on this computer.
+#[cfg(windows)]
+fn first_gpu(state: &fly_app_lib::state::AppState) -> String {
+    let gpus = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(fly_app_lib::gpu::refresh_devices(state))
+        .expect("the Vulkan build lists the graphics cards");
+    gpus.first().expect("a graphics card").id.clone()
+}
+
+#[cfg(not(windows))]
+fn first_gpu(_: &fly_app_lib::state::AppState) -> String {
+    "auto".into()
+}
 
 #[cfg(test)]
 mod der_tests {

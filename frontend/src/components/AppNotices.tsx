@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { Archive, AudioLines, CircleAlert, HardDrive, Lock, Sparkles } from "lucide-react";
+import { Archive, AudioLines, CircleAlert, Cpu, HardDrive, Lock, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { backupNoticeCopy } from "../backupModel";
 import {
@@ -7,6 +7,7 @@ import {
   appErrorCopy,
   audioLostCopy,
   consentSkipsCopy,
+  gpuOffCopy,
   updateNoticeVisible,
   type AudioLost,
 } from "../notices";
@@ -18,6 +19,7 @@ import { recoveredKeptLocalCopy, useRecoveredKeptLocal } from "./useRecoveredKep
 import { useBackupNotice } from "./BackupNotice";
 import { useConsentSkips } from "./CloudConsent";
 import { useCompressNotice } from "./CompressNotice";
+import { useGpuOffNotice } from "./GpuOffNotice";
 import SystemAudioNotice from "./SystemAudioNotice";
 import UpdateBanner from "./UpdateBanner";
 import { Button, Notice, NoticeStack, type StackedNotice } from "./ui";
@@ -79,6 +81,7 @@ export default function AppNotices({
   const skips = useConsentSkips();
   const compressed = useCompressNotice();
   const noBackup = useBackupNotice();
+  const gpuOff = useGpuOffNotice();
   const recovered = useRecoveredKeptLocal();
   const [audioLost, dismissAudioLost] = useAudioLost();
 
@@ -314,6 +317,28 @@ export default function AppNotices({
           title={copy.title}
           steps={copy.steps}
           onDismiss={noBackup.dismiss}
+          dismissLabel="Dismiss"
+        >
+          {copy.cause}
+        </Notice>
+      ),
+    });
+  }
+
+  // No graphics card could be used (once per reason; the transcript was made
+  // on the CPU anyway). Waits out a recording.
+  if (gpuOff.off !== null && !recordingActive) {
+    const copy = gpuOffCopy(gpuOff.off);
+    notices.push({
+      id: "gpu-off",
+      priority: NOTICE_PRIORITY.gpuOff,
+      node: (
+        <Notice
+          tone="warning"
+          icon={<Cpu size={18} strokeWidth={1.75} />}
+          title={copy.title}
+          steps={copy.steps}
+          onDismiss={gpuOff.dismiss}
           dismissLabel="Dismiss"
         >
           {copy.cause}

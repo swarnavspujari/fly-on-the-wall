@@ -265,12 +265,17 @@ pub fn finish(app: &AppHandle, app_state: AppState) {
     // nvidia-smi and must never sit in front of first paint.
     {
         let handle = app.clone();
+        #[cfg(windows)]
+        let listing = app.clone();
         tauri::async_runtime::spawn(async move {
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 let state = handle.state::<AppState>();
                 hw::detect_and_cache(&state.storage.lock().unwrap());
             })
             .await;
+            // Which GPUs there are, for Settings.
+            #[cfg(windows)]
+            crate::gpu::refresh_in_background(&listing);
         });
     }
     // Reclaim disk from download temp files a crashed run stranded
