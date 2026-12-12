@@ -62,6 +62,14 @@ export function classifyWarning(text: string): CaptureWarning {
   return { side, label, text, privacyPane };
 }
 
+/** A warning says audio is going missing. (A muted or silent output isn't
+ *  that: there may be nothing to hear.) */
+export function audioInTrouble(warnings: string[]): boolean {
+  return warnings
+    .map((w) => classifyWarning(w).label)
+    .some((label) => label !== "Output muted" && label !== "Volume at 0%");
+}
+
 export interface HealthChip {
   side: CaptureSide;
   /** "ok": that side was heard in the last ~1.5 s (or, with no reading, the

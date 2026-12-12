@@ -16,7 +16,7 @@ The cross-cutting store of non-secret settings: the generic `get_app_setting` / 
 ### Public API
 | Item | Line | Used by |
 |---|---|---|
-| `is_webview_setting_key(&str) -> bool` (the read allowlist): prefix `consent.` / `capture.` / `ui.`, ≤ 128 chars, `[A-Za-z0-9._-]` only | `commands.rs:59-66` | `get_app_setting`, `is_webview_writable_setting_key`, `llm_commands.rs:1313` (test) |
+| `is_webview_setting_key(&str) -> bool` (the read allowlist): prefix `consent.` / `capture.` / `ui.`, or exactly `live.enabled`; ≤ 128 chars, `[A-Za-z0-9._-]` only | `commands.rs:59-66` | `get_app_setting`, `is_webview_writable_setting_key`, `llm_commands.rs:1313` (test) |
 | `is_webview_writable_setting_key(&str) -> bool` (the write allowlist): the read allowlist minus `consent.cloud_llm.*`, compared case-insensitively | `commands.rs:68-79` | `set_app_setting` (through `check_webview_writable_setting_key`, `commands.rs:89-96`) |
 | `CLOUD_CONSENT_PREFIX = "consent.cloud_llm."` | `llm_commands.rs:61-66` | `is_webview_writable_setting_key`, `cloud_consent_key`, `reset_unseen_cloud_consent` |
 | `cloud_consent_prompt(provider, at_launch) -> ConsentPrompt{title, message, allow, decline}` (and `cloud_consent_prompt_for(provider, at_launch, custom_host)`, `consent_recipient`): the disclosure, built from the provider id. When the provider's saved base URL isn't its default server, `cloud_consent_question` names it: "sent to the server at <host> (your custom <Vendor> endpoint)". The launch variant starts with "Your AI provider is set to …" and declines with "Not now" instead of "Cancel" | `llm_commands.rs:135-176` | `cloud_consent_question`, tests |
@@ -102,7 +102,7 @@ The app-wide registry. All rows live in the SQLite `settings` table (`crates/fly
 | `calendar.google.client_id`, `calendar.ms.client_id` | app-calendar | `calendar_commands.rs:38,56,135-137` | `calendar_commands.rs:184,187` | no |
 | `calendar.google.disabled_ids`, `calendar.ms.disabled_ids` | app-calendar | `calendar_commands.rs:66` | `calendar_commands.rs:415` | no |
 | `import.staged.<meeting_id>` | app-import | `import_commands.rs:320` | `import_commands.rs:336`; deleted 408, 566 | no |
-| `live.enabled` | app-recording | `live.rs:92` (default on) | none in code (inferred: set by hand) | no |
+| `live.enabled` | app-recording | `live.rs` (default on) | `set_app_setting` | yes (this exact key) |
 | `privacy.audio_retention_days` | app-privacy | `crates/fly-storage/src/privacy.rs:451` | `crates/fly-storage/src/privacy.rs:460-462` (choices only) | no |
 | `privacy.retention_last_sweep` | app-privacy | `privacy.rs:187` | `privacy.rs:225` | no |
 | `privacy.retention_held` | app-privacy | `privacy.rs:316` | `privacy.rs:215`; deleted 183, 223 | no |
@@ -144,7 +144,7 @@ None. The consent dialog is an OS dialog shown in-process (Windows TaskDialog, m
 - **Outbound:** [fly-storage](fly-storage.md) `settings.rs`, [fly-secrets](fly-secrets.md), [app-pipeline](app-pipeline.md) (`scheduler::retry_consent_skipped`, `ai_pass`), [app-llm](app-llm.md) (`PROVIDERS`, `provider_vendor`, `secret_key_for`, `validate_base_url`); the `rfd` crate for the native dialog (the same version and features tauri-plugin-dialog already builds, desktop targets only), and Tauri's `AppHandle` (main thread, main window as the dialog's parent).
 
 ## Invariants
-- Webview-readable keys stay limited to `consent.` / `capture.` / `ui.`; anything else gets a dedicated, validating command. Spec §2 item 2; THREAT_MODEL T3. Enforced at `commands.rs:59-96`, checked on read (`commands.rs:100`) and, with the narrower write allowlist, on write (`commands.rs:111`).
+- Webview-readable keys stay limited to `consent.` / `capture.` / `ui.` and `live.enabled` (a plain on/off); anything else gets a dedicated, validating command. Spec §2 item 2; THREAT_MODEL T3. Enforced at `commands.rs:59-96`, checked on read (`commands.rs:100`) and, with the narrower write allowlist, on write (`commands.rs:111`).
 - Secrets never go through the generic settings commands (`commands.rs:52-53`). API keys are written only by `set_llm_settings` to the keychain.
 - Custom base URLs for keyed providers must be https (http only for loopback), checked on save here and on use in `build_provider`. T4.
 - A saved key and a recorded consent only cover the endpoint they were given for: `apply_llm_settings` refuses a change of origin without the key, drops the old key before saving a new origin, and deletes the provider's consent so `request_cloud_consent` asks again (Settings asks right after such a save). `set_llm_settings` is the only writer of `llm.<provider>.base_url` (`llm.*` isn't webview-writable through `set_app_setting`). T4.

@@ -6,18 +6,33 @@
 //!
 //! Always uses the small (Light-tier) model regardless of the ASR tier: live
 //! chunks must transcribe faster than they accumulate on laptop CPUs.
+//!
+//! Captions never cost a recording its audio: they pause while the computer is
+//! busy or the capture loses audio (`caption_guard`). The user can turn them
+//! off and on at any time, also while recording ([`ENABLED_KEY`]). What was said
+//! meanwhile gets no captions (`live:gap`); it is in the full transcript.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fly_asr::TranscriptionEngine;
 use tauri::{Emitter, Manager};
 
+use crate::caption_guard::{CaptionGuard, Reading};
 use crate::models;
 use crate::state::AppState;
 
-const TICK_MS: u64 = 5_000;
+/// Live captions on or off: "true" / "false", on when absent. Settings ›
+/// Recording writes it through `set_app_setting`; the running loop reads it at
+/// every look, so it applies at once.
+pub const ENABLED_KEY: &str = "live.enabled";
+
+/// How often the loop looks for new audio…
+const TICK: Duration = Duration::from_secs(5);
+/// …and, while a chunk is being transcribed, at the machine and the setting.
+const LOOK: Duration = Duration::from_secs(1);
 /// Don't bother transcribing less than this much new audio…
 const MIN_CHUNK_SECS: u64 = 8;
 /// …and never take more than this in one bite.
@@ -37,8 +52,30 @@ struct LiveSegment {
 #[derive(Clone, serde::Serialize)]
 pub struct LiveStatus {
     meeting_id: String,
-    state: &'static str, // "ready" | "unavailable"
+    state: State,
     detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Listening.
+    Ready,
+    /// The engine can't run; `detail` says why.
+    Unavailable,
+    /// Stopped for now to protect the recording.
+    Paused,
+    /// Turned off by the user.
+    Off,
+}
+
+/// A stretch of the recording that got no captions (`live:gap`), sent when
+/// they come back.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LiveGap {
+    meeting_id: String,
+    start_ms: u64,
+    end_ms: u64,
 }
 
 /// Emit a `live:status` event AND remember it in AppState: the pane mounts
@@ -119,6 +156,28 @@ impl LiveCaptioner {
 
     pub fn tmp_dir(&self) -> &Path {
         &self.tmp_dir
+    }
+
+    /// Give up on the audio not yet transcribed and carry on from what is
+    /// recorded by now. Returns the stretch left out, on the recording's
+    /// timeline, if there is any.
+    pub fn skip_to_now(&mut self) -> Option<(u64, u64)> {
+        let mut gap: Option<(u64, u64)> = None;
+        for cur in self.cursors.iter_mut() {
+            let Some((total, rate)) = recorded_samples(&cur.path) else {
+                continue;
+            };
+            if total <= cur.consumed_samples {
+                continue;
+            }
+            let ms = |samples: u64| samples * 1000 / u64::from(rate);
+            let (from, to) = (ms(cur.consumed_samples), ms(total));
+            gap = Some(gap.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+            cur.consumed_samples = total;
+            // what was said before the gap is no lead-in to what comes after
+            cur.prompt_tail.clear();
+        }
+        gap
     }
 
     /// Transcribe the new audio of each channel that has at least
@@ -222,25 +281,67 @@ pub fn spawn(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf) -> Arc
     stop
 }
 
-async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: Arc<AtomicBool>) {
-    let data_dir = app.state::<AppState>().data_dir.clone();
+/// Whether the user wants captions (see [`ENABLED_KEY`]).
+fn enabled(state: &AppState) -> bool {
+    let storage = state.storage.lock().unwrap();
+    !matches!(storage.get_setting(ENABLED_KEY), Ok(Some(v)) if v == "false")
+}
 
-    // Live is opt-out via setting; also silently absent if whisper isn't
-    // resolvable (the post-meeting pipeline will download/report properly).
-    let enabled = {
-        let state = app.state::<AppState>();
-        let storage = state.storage.lock().unwrap();
-        storage
-            .get_setting("live.enabled")
-            .ok()
-            .flatten()
-            .map(|v| v != "false")
-            .unwrap_or(true)
-    };
-    if !enabled {
-        return;
+/// The recording as the loop needs it: paused by the user, and the audio it
+/// has lost so far. `None` once it is over.
+fn recording_now(state: &AppState, meeting_id: &str) -> Option<(bool, u64)> {
+    let rec = state.recording.lock().unwrap();
+    let rec = rec.as_ref().filter(|r| r.meeting_id == meeting_id)?;
+    let paused = rec.session.state() == fly_audio::CaptureState::Paused;
+    Some((paused, rec.session.health().audio_lost_ms()))
+}
+
+/// Looks at the machine and decides whether captions may run.
+struct Watch {
+    /// `None` where the OS won't say: then only lost audio pauses captions.
+    cpu: Option<sysinfo::System>,
+    guard: CaptionGuard,
+    looked: Instant,
+}
+
+impl Watch {
+    fn new() -> Self {
+        let mut cpu = sysinfo::System::new().ok();
+        // the first reading only sets the baseline
+        if let Some(cpu) = &mut cpu {
+            cpu.refresh_cpu_usage();
+        }
+        Self {
+            cpu,
+            guard: CaptionGuard::default(),
+            looked: Instant::now(),
+        }
     }
 
+    /// What captions should be doing now, going by the setting, the capture
+    /// and the processor. `None` once the recording is over.
+    fn look(&mut self, state: &AppState, meeting_id: &str) -> Option<State> {
+        let (_, lost_ms) = recording_now(state, meeting_id)?;
+        let cpu_pct = self.cpu.as_mut().map_or(0.0, |cpu| {
+            cpu.refresh_cpu_usage();
+            cpu.global_cpu_usage()
+        });
+        let busy = self.guard.update(Reading {
+            over: std::mem::replace(&mut self.looked, Instant::now()).elapsed(),
+            cpu_pct,
+            lost_ms,
+        });
+        Some(match (enabled(state), busy) {
+            (false, _) => State::Off,
+            (true, true) => State::Paused,
+            (true, false) => State::Ready,
+        })
+    }
+}
+
+/// The caption engine, downloaded on first use.
+async fn engine(app: &tauri::AppHandle) -> Result<impl TranscriptionEngine, String> {
+    let data_dir = app.state::<AppState>().data_dir.clone();
     let on_model = {
         let app = app.clone();
         move |p: models::ModelProgress| {
@@ -251,7 +352,7 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
     // settle on "unavailable" promptly, not after ~12 s of mirror retries —
     // post-meeting transcription (DownloadEffort::Full) rescues the models
     // later anyway.
-    let exe = match models::ensure_tool_with(
+    let exe = models::ensure_tool_with(
         &on_model,
         &data_dir,
         models::WHISPER_ENGINE_ID,
@@ -259,57 +360,40 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
         "live transcript needs whisper.cpp",
         models::DownloadEffort::SingleAttempt,
     )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            set_status(
-                &app,
-                LiveStatus {
-                    meeting_id,
-                    state: "unavailable",
-                    detail: e,
-                },
-            );
-            return;
-        }
-    };
-    let model = match models::ensure_with(
+    .await?;
+    let model = models::ensure_with(
         &on_model,
         &data_dir,
         LIVE_MODEL,
         models::DownloadEffort::SingleAttempt,
     )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            set_status(
-                &app,
-                LiveStatus {
-                    meeting_id,
-                    state: "unavailable",
-                    detail: e,
-                },
-            );
-            return;
-        }
+    .await?;
+    Ok(live_engine(exe, model))
+}
+
+async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: Arc<AtomicBool>) {
+    let state = app.state::<AppState>();
+    let data_dir = state.data_dir.clone();
+    let tell = |state: State, detail: String| {
+        let meeting_id = meeting_id.clone();
+        set_status(
+            &app,
+            LiveStatus {
+                meeting_id,
+                state,
+                detail,
+            },
+        );
     };
-    let engine = live_engine(exe, model);
-    set_status(
-        &app,
-        LiveStatus {
-            meeting_id: meeting_id.clone(),
-            state: "ready",
-            detail: String::new(),
-        },
-    );
 
     // Chunk files go to the machine-local scratch dir keyed by meeting id,
     // not the meeting folder (which a rename can move mid-recording).
     let tmp_dir = fly_storage::scratch::meeting_scratch_dir(&data_dir, &meeting_id)
         .join(fly_storage::scratch::LIVE_TMP_DIR);
     let mut captioner = LiveCaptioner::new(&out_dir, tmp_dir);
+    let mut watch = Watch::new();
+    let mut now = State::Ready;
+    let mut ready_engine = None;
 
     // Chunk failures across both channels, reset by any success. Engine
     // resolution succeeding does not mean the engine RUNS (missing dylib,
@@ -320,27 +404,73 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
     // which flips the status back to ready).
     let mut consecutive_failures: u32 = 0;
 
+    if enabled(&state) {
+        match engine(&app).await {
+            Ok(e) => ready_engine = Some(e),
+            Err(e) => return tell(State::Unavailable, e),
+        }
+        tell(State::Ready, String::new());
+    }
+
     while !stop.load(Ordering::Relaxed) {
-        tokio::time::sleep(std::time::Duration::from_millis(TICK_MS)).await;
+        let Some(next) = watch.look(&state, &meeting_id) else {
+            break; // recording ended
+        };
+        if next != now {
+            tracing::info!(from = ?now, to = ?next, "live captions");
+            if next == State::Ready {
+                if ready_engine.is_none() {
+                    // turned on for the first time in this recording
+                    match engine(&app).await {
+                        Ok(e) => ready_engine = Some(e),
+                        Err(e) => return tell(State::Unavailable, e),
+                    }
+                }
+                if let Some((start_ms, end_ms)) = captioner.skip_to_now() {
+                    let _ = app.emit(
+                        "live:gap",
+                        LiveGap {
+                            meeting_id: meeting_id.clone(),
+                            start_ms,
+                            end_ms,
+                        },
+                    );
+                }
+                consecutive_failures = 0;
+            }
+            tell(next, String::new());
+            now = next;
+        }
+        tokio::time::sleep(if now == State::Ready { TICK } else { LOOK }).await;
+        // Paused by the user → nothing new is being written; skip cheaply.
+        let recording = recording_now(&state, &meeting_id);
+        let (State::Ready, Some((false, _)), Some(engine)) = (now, recording, &ready_engine) else {
+            continue;
+        };
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        // Paused → nothing new is being written; skip cheaply.
-        let paused = {
-            let state = app.state::<AppState>();
-            let rec = state.recording.lock().unwrap();
-            match rec.as_ref() {
-                Some(r) if r.meeting_id == meeting_id => {
-                    r.session.state() == fly_audio::CaptureState::Paused
+
+        // A chunk can take long when the machine is full, which is exactly
+        // when captions must get out of the way: keep looking meanwhile, and
+        // drop the chunk (which stops its whisper) when they must.
+        let chunk = fly_sidecar::with_step_aside(
+            fly_sidecar::StepAside::default(),
+            captioner.tick(engine, &stop),
+        );
+        let must_stop = async {
+            loop {
+                tokio::time::sleep(LOOK).await;
+                if watch.look(&state, &meeting_id) != Some(State::Ready) {
+                    return;
                 }
-                _ => break, // recording ended
             }
         };
-        if paused {
-            continue;
-        }
-
-        for outcome in captioner.tick(&engine, &stop).await {
+        let outcomes = tokio::select! {
+            outcomes = chunk => outcomes,
+            () = must_stop => continue,
+        };
+        for outcome in outcomes {
             match outcome {
                 ChunkOutcome::Text {
                     channel,
@@ -349,14 +479,7 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
                     ..
                 } => {
                     if consecutive_failures >= FAILURES_BEFORE_UNAVAILABLE {
-                        set_status(
-                            &app,
-                            LiveStatus {
-                                meeting_id: meeting_id.clone(),
-                                state: "ready",
-                                detail: String::new(),
-                            },
-                        );
+                        tell(State::Ready, String::new());
                     }
                     consecutive_failures = 0;
                     if !text.trim().is_empty() {
@@ -379,16 +502,12 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
                             "live chunk transcription keeps failing — captions \
                              unavailable: {e}"
                         );
-                        set_status(
-                            &app,
-                            LiveStatus {
-                                meeting_id: meeting_id.clone(),
-                                state: "unavailable",
-                                detail: format!(
-                                    "Live captions are unavailable ({e}) — the full \
-                                     transcript still arrives after Stop."
-                                ),
-                            },
+                        tell(
+                            State::Unavailable,
+                            format!(
+                                "Live captions are unavailable ({e}) — the full \
+                                 transcript still arrives after Stop."
+                            ),
                         );
                     } else {
                         tracing::debug!("live chunk transcription failed: {e}");
@@ -400,14 +519,15 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
     let _ = std::fs::remove_dir_all(captioner.tmp_dir());
 }
 
-/// Read the samples appended past `consumed` from a mono 16-bit WAV that is
-/// still being written (go by file length, not the header's sizes, which
-/// lag the data; our own writer emits the canonical 44-byte header). Returns
-/// `(samples, rate, start_sample)` only when at least MIN_CHUNK_SECS of new
-/// audio exist; bounded by MAX_CHUNK_SECS. Reads only the header and the new
-/// stretch — never the whole growing file (≈345 MB per channel per hour).
-fn take_chunk(path: &Path, consumed: u64) -> Option<(Vec<f32>, u32, u64)> {
-    use std::io::{Read, Seek, SeekFrom};
+/// Samples recorded so far in a mono 16-bit WAV that is still being written
+/// (by file length, see [`take_chunk`]), and its rate.
+fn recorded_samples(path: &Path) -> Option<(u64, u32)> {
+    let (_, len, rate) = open_growing_wav(path)?;
+    Some(((len - 44) / 2, rate))
+}
+
+fn open_growing_wav(path: &Path) -> Option<(std::fs::File, u64, u32)> {
+    use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     if len < 44 {
@@ -416,9 +536,18 @@ fn take_chunk(path: &Path, consumed: u64) -> Option<(Vec<f32>, u32, u64)> {
     let mut header = [0u8; 44];
     file.read_exact(&mut header).ok()?;
     let rate = u32::from_le_bytes(header[24..28].try_into().ok()?);
-    if rate == 0 {
-        return None;
-    }
+    (rate > 0).then_some((file, len, rate))
+}
+
+/// Read the samples appended past `consumed` from a mono 16-bit WAV that is
+/// still being written (go by file length, not the header's sizes, which
+/// lag the data; our own writer emits the canonical 44-byte header). Returns
+/// `(samples, rate, start_sample)` only when at least MIN_CHUNK_SECS of new
+/// audio exist; bounded by MAX_CHUNK_SECS. Reads only the header and the new
+/// stretch — never the whole growing file (≈345 MB per channel per hour).
+fn take_chunk(path: &Path, consumed: u64) -> Option<(Vec<f32>, u32, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut file, len, rate) = open_growing_wav(path)?;
     let total_samples = (len - 44) / 2;
     let new = total_samples.saturating_sub(consumed);
     if new < MIN_CHUNK_SECS * rate as u64 {
@@ -457,5 +586,55 @@ mod tests {
         assert!(take_chunk(&path, 160_000).is_none());
         // 2 s remaining < 8 s minimum
         assert!(take_chunk(&path, 128_000).is_none());
+    }
+
+    /// Captions that come back start at what is said now, and the stretch they
+    /// missed is reported once, from the first channel's end to the last's.
+    #[test]
+    fn coming_back_skips_what_was_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, secs: usize| {
+            let samples = vec![0.1f32; secs * 16_000];
+            fly_audio::mix::write_wav_mono_16(&dir.path().join(name), &samples, 16_000).unwrap();
+        };
+        write("recording.mic.wav", 10);
+        write("recording.system.wav", 12);
+        let mut c = LiveCaptioner::new(dir.path(), dir.path().join("tmp"));
+        c.cursors[0].consumed_samples = 8 * 16_000;
+        c.cursors[1].consumed_samples = 9 * 16_000;
+        c.cursors[0].prompt_tail = "said before".into();
+        assert_eq!(c.skip_to_now(), Some((8_000, 12_000)));
+        assert!(c.cursors[0].prompt_tail.is_empty());
+        assert_eq!(c.skip_to_now(), None, "nothing new since");
+        write("recording.mic.wav", 20);
+        let (_, _, start) = take_chunk(&c.cursors[0].path, c.cursors[0].consumed_samples).unwrap();
+        assert_eq!(start, 10 * 16_000);
+    }
+
+    #[test]
+    fn captions_are_on_unless_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::init_with(
+            dir.path().to_path_buf(),
+            Arc::new(fly_secrets::MemorySecretStore::default()),
+        )
+        .unwrap();
+        let set = |v: &str| {
+            let storage = state.storage.lock().unwrap();
+            storage.set_setting(ENABLED_KEY, v).unwrap();
+        };
+        assert!(enabled(&state));
+        set("false");
+        assert!(!enabled(&state));
+        set("true");
+        assert!(enabled(&state));
+    }
+
+    /// The pane matches on these words (frontend LivePane.tsx).
+    #[test]
+    fn the_status_words_are_the_ui_contract() {
+        let words = [State::Ready, State::Unavailable, State::Paused, State::Off]
+            .map(|s| serde_json::to_value(s).unwrap());
+        assert_eq!(words, ["ready", "unavailable", "paused", "off"]);
     }
 }

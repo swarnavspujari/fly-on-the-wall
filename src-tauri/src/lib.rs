@@ -8,6 +8,7 @@ pub mod audio_store;
 pub mod backups;
 mod calendar_commands;
 mod calendar_defaults;
+mod caption_guard;
 mod commands;
 pub mod connectors;
 pub mod embeddings;
