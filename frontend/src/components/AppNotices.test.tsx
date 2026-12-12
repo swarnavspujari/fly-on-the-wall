@@ -675,7 +675,7 @@ describe("AppNotices › no backup of the library was saved", () => {
 describe("AppNotices › transcripts made on the CPU for now", () => {
   const notice = (host: HTMLElement) =>
     [...host.querySelectorAll<HTMLElement>(".fly-notice")].find((n) =>
-      n.textContent?.includes("Transcripts are made on the CPU for now"),
+      n.textContent?.includes("Transcripts aren't using the graphics card"),
     );
 
   it("asks again once a run has chosen its hardware, and Dismiss tells the backend", async () => {
@@ -693,6 +693,10 @@ describe("AppNotices › transcripts made on the CPU for now", () => {
     stage("preparing-audio");
     await flush();
     expect(notice(host)!.textContent).toContain("Test GPU failed.");
+    const p = props();
+    rerender(<AppNotices {...p} />);
+    click([...notice(host)!.querySelectorAll("button")].find((b) => b.textContent === "Settings")!);
+    expect(p.onOpenEngineSettings).toHaveBeenCalledTimes(1);
     rerender(<AppNotices {...props({ recordingActive: true })} />);
     expect(notice(host)).toBeUndefined();
     rerender(<AppNotices {...props()} />);

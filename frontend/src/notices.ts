@@ -67,7 +67,7 @@ export function gpuOffCopy(off: GpuOff): NoticeCopy {
     failed: ["Update the graphics card's driver.", again],
   }[off.cause];
   return {
-    title: "Transcripts are made on the CPU for now",
+    title: "Transcripts aren't using the graphics card",
     cause: `${gpuOffReason(off)} Transcripts still work, but take longer.`,
     steps,
     details: null,

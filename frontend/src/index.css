@@ -666,6 +666,7 @@
 }
 .fly-settings-main {
   flex: 1;
+  min-height: 0; /* narrow windows stack the nav above: keep the scroll inside */
   min-width: 0;
   display: flex;
   flex-direction: column;
