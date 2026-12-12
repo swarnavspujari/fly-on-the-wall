@@ -598,9 +598,17 @@ pub fn is_executable_attachment(path: &std::path::Path) -> bool {
         "application",
         "settingcontent-ms",
     ];
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| EXEC.contains(&e.to_ascii_lowercase().as_str()))
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    // Windows drops trailing dots and spaces when it resolves a name, so
+    // "setup.exe." and "setup.exe " run as setup.exe; Path::extension() sees
+    // no extension (or "exe ") there. A name that is only an extension
+    // (".exe") has no extension to Path::extension() either, but Windows
+    // treats it as one.
+    let name = name.trim_end_matches(['.', ' ']);
+    name.rsplit_once('.')
+        .map(|(_, e)| EXEC.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
 }
 
@@ -902,6 +910,36 @@ mod attachment_guard_tests {
         // and a program name in front of a document extension is a document
         for name in ["setup.exe.txt", "run.bat.pdf", "x.sh.md"] {
             assert!(!blocked(name), "{name} is a document");
+        }
+    }
+
+    #[test]
+    fn a_name_windows_trims_does_not_hide_the_program() {
+        // Windows ignores trailing dots and spaces, so these all run as .exe/.bat
+        for name in [
+            "setup.exe.",
+            "setup.exe..",
+            "setup.exe ",
+            "setup.exe . ",
+            "run.BAT.",
+            "invoice.pdf.exe.",
+        ] {
+            assert!(blocked(name), "{name:?} must not be opened");
+        }
+        // a name that is only an extension still has that extension
+        for name in [".exe", ".bat", ".PS1", ".lnk"] {
+            assert!(blocked(name), "{name:?} must not be opened");
+        }
+        // trimming doesn't turn documents into programs
+        for name in [
+            "notes.",
+            "notes.txt.",
+            "report.pdf ",
+            ". ",
+            ".",
+            ".gitignore",
+        ] {
+            assert!(!blocked(name), "{name:?} is not a program");
         }
     }
 
