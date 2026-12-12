@@ -208,7 +208,7 @@ async fn unload_model(client: &reqwest::Client, model: &str) {
 /// last reading.
 async fn wait_quiet(max: Duration, below: f32) -> (u64, f32) {
     let t0 = Instant::now();
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo");
     sys.refresh_cpu_usage();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -221,14 +221,14 @@ async fn wait_quiet(max: Duration, below: f32) -> (u64, f32) {
 }
 
 fn machine() -> Value {
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo");
     sys.refresh_memory();
     sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
     json!({
         "cpu": sys.cpus().first().map(|c| c.brand().trim().to_string()),
         "logical_cpus": sys.cpus().len(),
         "ram_gb": (sys.total_memory() as f64 / 1024f64.powi(3) * 10.0).round() / 10.0,
-        "os": sysinfo::System::long_os_version(),
+        "os": sysinfo::System::long_os_version().ok(),
     })
 }
 

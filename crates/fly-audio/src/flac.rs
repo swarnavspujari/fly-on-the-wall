@@ -584,6 +584,24 @@ impl FlacSamples {
 pub(crate) mod tests {
     use super::*;
 
+    /// The STREAMINFO check compares `Md5` output bytes against the header;
+    /// pin the digest of a known input (RFC 1321 test vector) so a hashing
+    /// crate upgrade can't change what "matches" means.
+    #[test]
+    fn md5_matches_the_rfc_1321_vector() {
+        let mut md5 = Md5::new();
+        md5.update(b"a");
+        md5.update(b"bc");
+        let digest: [u8; 16] = md5.finalize().into();
+        assert_eq!(
+            digest,
+            [
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72
+            ]
+        );
+    }
+
     /// A deterministic pseudo-random 16-bit signal (speech-ish: a few sines
     /// plus noise, with clipping excursions and digital silence).
     pub(crate) fn test_signal(frames: usize, channels: usize, seed: u64) -> Vec<i16> {
