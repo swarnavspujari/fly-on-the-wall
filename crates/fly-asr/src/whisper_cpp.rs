@@ -103,8 +103,9 @@ impl TranscriptionEngine for WhisperCppEngine {
 /// that is how it goes on. Never with the English ones: in their quiet parts
 /// whisper goes on in Hindi nobody spoke.
 ///
-/// A prompt needs some context allowance (`-mc 0` discards it). This one fills
-/// the 48 tokens, which leaves nothing of a bad window to spread to the next.
+/// A prompt needs some context allowance (`-mc 0` discards it). It fits in 48
+/// tokens (224 gave the same words), which leaves a bad window little room to
+/// spread to the next.
 /// A change here changes the words: change [`HINDI_ENGLISH_PLAN`] (part of the
 /// checkpoint key) with it.
 const HINDI_ENGLISH_PROMPT: &str =
