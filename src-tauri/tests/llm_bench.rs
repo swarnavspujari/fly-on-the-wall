@@ -263,7 +263,7 @@ impl RssSampler {
             let stop2 = stop.clone();
             let peak2 = peak.clone();
             Some(std::thread::spawn(move || {
-                let mut sys = sysinfo::System::new();
+                let mut sys = sysinfo::System::new().expect("sysinfo");
                 while !stop2.load(Ordering::Relaxed) {
                     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
                     let total: u64 = sys

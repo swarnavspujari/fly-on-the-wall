@@ -99,7 +99,7 @@ export function systemAudioCopy(os: string | null): NoticeCopy {
     ],
     detailsLabel: "Details",
     details:
-      "Fly on the Wall records the sound your computer plays, so a muted or silent output records silence.",
+      "Fly on the Wall records the sound your computer plays, so a muted or silent output can record as silence.",
   };
 }
 

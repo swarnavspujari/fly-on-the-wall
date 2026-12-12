@@ -1149,7 +1149,7 @@ export function Segmented<T extends string>({
       0,
       enabled.findIndex((o) => o.value === value),
     );
-    let next = at;
+    let next: number;
     if (e.key === "Home") next = 0;
     else if (e.key === "End") next = enabled.length - 1;
     else if (e.key === "ArrowLeft" || e.key === "ArrowUp")
