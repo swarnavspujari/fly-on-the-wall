@@ -166,7 +166,8 @@ impl WhisperCppEngine {
         }
 
         let json_path = PathBuf::from(format!("{}.json", out_base.display()));
-        let json = std::fs::read_to_string(&json_path)?;
+        // bytes, not a string: the file is not always valid UTF-8 (see below)
+        let json = std::fs::read(&json_path)?;
         let _ = std::fs::remove_file(&json_path);
         parse_whisper_json(&json)
     }
@@ -190,41 +191,115 @@ fn log_device_lines(stderr: &str) {
     }
 }
 
+/// The parts of whisper-cli's `-oj` file we read.
+#[derive(serde::Deserialize)]
+struct WhisperJson {
+    result: Option<WhisperResult>,
+    #[serde(default)]
+    transcription: Vec<WhisperEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct WhisperResult {
+    language: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct WhisperEntry {
+    offsets: Option<WhisperOffsets>,
+    #[serde(default)]
+    text: RawText,
+}
+
+#[derive(serde::Deserialize)]
+struct WhisperOffsets {
+    from: u64,
+    to: u64,
+}
+
+/// A JSON string kept as bytes: serde_json only hands over a string holding
+/// invalid UTF-8 when asked for bytes.
+#[derive(Default)]
+struct RawText(Vec<u8>);
+
+impl<'de> serde::Deserialize<'de> for RawText {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Bytes;
+        impl serde::de::Visitor<'_> for Bytes {
+            type Value = RawText;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_bytes<E>(self, b: &[u8]) -> std::result::Result<RawText, E> {
+                Ok(RawText(b.to_vec()))
+            }
+        }
+        d.deserialize_bytes(Bytes)
+    }
+}
+
+/// True when `bytes` stops in the middle of a UTF-8 character (and is valid
+/// up to there), so the next entry may hold the rest of it.
+fn ends_mid_character(bytes: &[u8]) -> bool {
+    matches!(std::str::from_utf8(bytes), Err(e) if e.error_len().is_none())
+}
+
 /// Parse whisper-cli's `-oj` output (with `-ml 1 -sow`, each transcription
 /// entry is one word).
-pub fn parse_whisper_json(json: &str) -> Result<RawTranscript> {
-    let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| AsrError::Engine(format!("bad JSON: {e}")))?;
-    let language = v
-        .pointer("/result/language")
-        .and_then(|l| l.as_str())
-        .map(str::to_string);
+///
+/// Whisper's tokens are byte sequences: in scripts outside its common
+/// vocabulary (Devanagari, for one) a character is spread over several
+/// tokens, and an entry can end between them, which makes the file invalid
+/// UTF-8. When the next entry holds the rest of the character, the two are
+/// joined back into one word spanning both time ranges. When nothing does
+/// (a decode window that ran out mid-character), the stray bytes are dropped
+/// rather than failing the whole recording.
+pub fn parse_whisper_json(json: &[u8]) -> Result<RawTranscript> {
+    let parsed: WhisperJson =
+        serde_json::from_slice(json).map_err(|e| AsrError::Engine(format!("bad JSON: {e}")))?;
 
     let mut words = Vec::new();
-    if let Some(entries) = v.get("transcription").and_then(|t| t.as_array()) {
-        for entry in entries {
-            let raw = entry.get("text").and_then(|t| t.as_str()).unwrap_or("");
-            if crate::is_non_speech_token(raw) {
-                continue;
-            }
-            let text = crate::clean_word_text(raw);
-            if text.is_empty() {
-                continue;
-            }
-            let from = entry.pointer("/offsets/from").and_then(|x| x.as_u64());
-            let to = entry.pointer("/offsets/to").and_then(|x| x.as_u64());
-            if let (Some(start_ms), Some(end_ms)) = (from, to) {
-                words.push(Word {
-                    text,
-                    start_ms,
-                    end_ms,
-                });
-            }
+    let mut entries = parsed.transcription.into_iter().peekable();
+    while let Some(entry) = entries.next() {
+        let RawText(mut bytes) = entry.text;
+        let mut offsets = entry.offsets;
+        while ends_mid_character(&bytes) {
+            let Some(rest) =
+                entries.next_if(|n| n.text.0.first().is_some_and(|b| b & 0xC0 == 0x80))
+            else {
+                break;
+            };
+            bytes.extend_from_slice(&rest.text.0);
+            offsets = match (offsets, rest.offsets) {
+                (Some(a), Some(b)) => Some(WhisperOffsets {
+                    from: a.from,
+                    to: b.to.max(a.to),
+                }),
+                (a, b) => a.or(b),
+            };
+        }
+        let raw = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).replace('\u{FFFD}', ""),
+        };
+        if crate::is_non_speech_token(&raw) {
+            continue;
+        }
+        let text = crate::clean_word_text(&raw);
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(WhisperOffsets { from, to }) = offsets {
+            words.push(Word {
+                text,
+                start_ms: from,
+                end_ms: to,
+            });
         }
     }
 
     Ok(RawTranscript {
-        language,
+        language: parsed.result.and_then(|r| r.language),
         words: crate::drop_non_speech_spans(words),
         segments: vec![],
     })
@@ -459,7 +534,7 @@ mod tests {
                 {"offsets": {"from": 1000, "to": 2040}, "text": " everyone."}
             ]
         }"#;
-        let t = parse_whisper_json(json).unwrap();
+        let t = parse_whisper_json(json.as_bytes()).unwrap();
         assert_eq!(t.language.as_deref(), Some("en"));
         assert_eq!(t.words.len(), 3);
         assert_eq!(t.words[0].text, "Good");
@@ -467,8 +542,94 @@ mod tests {
         assert_eq!(t.words[2].end_ms, 2040);
     }
 
+    /// `-oj` output from (from, to, text bytes) entries, written the way
+    /// whisper-cli writes it: raw bytes, no UTF-8 repair.
+    fn word_json(entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
+        let mut out = br#"{"result": {"language": "hi"}, "transcription": ["#.to_vec();
+        for (i, (from, to, text)) in entries.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend(
+                format!(r#"{{"offsets": {{"from": {from}, "to": {to}}}, "text": ""#).bytes(),
+            );
+            out.extend_from_slice(text);
+            out.extend(br#""}"#);
+        }
+        out.extend(b"]}");
+        out
+    }
+
+    fn spans(t: &RawTranscript) -> Vec<(&str, u64, u64)> {
+        t.words
+            .iter()
+            .map(|w| (w.text.as_str(), w.start_ms, w.end_ms))
+            .collect()
+    }
+
+    /// "\u{939}\u{948}" is e0 a4 b9 e0 a5 88: cut it after every byte, across
+    /// two entries and across six, and the word and its full time range
+    /// come back.
+    #[test]
+    fn characters_split_across_entries_are_rejoined() {
+        let word = " \u{939}\u{948}".as_bytes();
+        for cut in 2..word.len() {
+            if std::str::from_utf8(&word[..cut]).is_ok() {
+                continue; // a whole-character cut is two valid entries
+            }
+            let json = word_json(&[
+                (0, 100, b" Print"),
+                (100, 200, &word[..cut]),
+                (200, 350, &word[cut..]),
+                (350, 500, b" Layout"),
+            ]);
+            assert!(std::str::from_utf8(&json).is_err());
+            let t = parse_whisper_json(&json).unwrap();
+            assert_eq!(
+                spans(&t),
+                vec![
+                    ("Print", 0, 100),
+                    ("\u{939}\u{948}", 100, 350),
+                    ("Layout", 350, 500)
+                ],
+                "cut at byte {cut}"
+            );
+            assert_eq!(t.language.as_deref(), Some("hi"));
+        }
+
+        // one character over three entries
+        let json = word_json(&[(0, 10, b" \xe0"), (10, 20, b"\xa4"), (20, 30, b"\xb9")]);
+        let t = parse_whisper_json(&json).unwrap();
+        assert_eq!(spans(&t), vec![("\u{939}", 0, 30)]);
+    }
+
+    /// The shape seen in real output: a 30 s window ends mid-character and
+    /// the next window starts afresh, so the rest never arrives. The stray
+    /// bytes go, the words around them stay.
+    #[test]
+    fn unfinished_character_is_dropped_not_fatal() {
+        let json = word_json(&[
+            (29_000, 30_000, " \u{906}\u{909}\u{91f}".as_bytes()),
+            (30_000, 30_000, b" \xe0\xa4"),
+            (30_000, 30_200, b""),
+            (30_200, 30_410, b" Print"),
+            (30_410, 30_900, "\u{0939}\u{0948}".as_bytes()),
+            (30_900, 31_000, b" ok\xe0\xa4"),
+        ]);
+        let t = parse_whisper_json(&json).unwrap();
+        assert_eq!(
+            spans(&t),
+            vec![
+                ("\u{906}\u{909}\u{91f}", 29_000, 30_000),
+                ("Print", 30_200, 30_410),
+                ("\u{939}\u{948}", 30_410, 30_900),
+                ("ok", 30_900, 31_000),
+            ]
+        );
+    }
+
     #[test]
     fn bad_json_is_an_engine_error() {
-        assert!(parse_whisper_json("not json").is_err());
+        assert!(parse_whisper_json(b"not json").is_err());
     }
 }
