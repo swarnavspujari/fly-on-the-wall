@@ -21,13 +21,13 @@
 //!   LLM_BENCH_RUN=2               # repeat-run tag ("-r2" slug) for ≥3 samples
 //!   ANTHROPIC_API_KEY=sk-ant-...   # anthropic models; falls back to the
 //!                                  # app keychain (service com.flyonthewall.app)
-//!     cargo test -p fly-app --test llm_bench -- --ignored --nocapture
+//!     cargo test -p fly-app --features harnesses --test llm_bench -- --ignored --nocapture
 //!
 //! Judge phase (scores every run dir in LLM_BENCH_OUT against the reference):
 //!   LLM_BENCH_PHASE=judge
 //!   LLM_BENCH_REF=anthropic-claude-sonnet-5-default   # default
 //!   LLM_BENCH_JUDGE_MODEL=claude-sonnet-5             # default
-//!     cargo test -p fly-app --test llm_bench -- --ignored --nocapture
+//!     cargo test -p fly-app --features harnesses --test llm_bench -- --ignored --nocapture
 //!
 //! Results land in LLM_BENCH_OUT/<provider>-<model>-<variant>/results.json
 //! (raw outputs verbatim, so contract failures can be quoted) and judged.json.
@@ -263,7 +263,7 @@ impl RssSampler {
             let stop2 = stop.clone();
             let peak2 = peak.clone();
             Some(std::thread::spawn(move || {
-                let mut sys = sysinfo::System::new();
+                let mut sys = sysinfo::System::new().expect("sysinfo");
                 while !stop2.load(Ordering::Relaxed) {
                     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
                     let total: u64 = sys

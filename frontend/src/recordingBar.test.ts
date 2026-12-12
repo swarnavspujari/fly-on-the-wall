@@ -10,9 +10,9 @@ import {
 // The exact sentences the backend sends today (fly-audio cpal_backend.rs,
 // win_volume, tap_messages.rs). The chip labels key off these.
 const MUTED =
-  "System output is muted — the other participants' audio will record as silence. Unmute your speakers.";
+  "System output is muted — the other participants' audio may record as silence. Unmute your speakers.";
 const VOLUME_ZERO =
-  "System volume is at 0% — the other participants' audio will record as silence. Raise your system volume.";
+  "System volume is at 0% — the other participants' audio may record as silence. Raise your system volume.";
 const LOOPBACK =
   "System audio capture couldn't start (device busy) — only your microphone is being recorded, so the other participants won't be in this recording.";
 const MACOS =

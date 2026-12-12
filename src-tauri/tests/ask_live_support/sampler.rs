@@ -81,7 +81,7 @@ impl Sampler {
         let upstream = upstream.to_string();
         let task = tokio::spawn(async move {
             let client = reqwest::Client::new();
-            let mut sys = System::new();
+            let mut sys = System::new().expect("sysinfo");
             sys.refresh_cpu_usage();
             sys.refresh_memory();
             sys.refresh_processes(ProcessesToUpdate::All, true);

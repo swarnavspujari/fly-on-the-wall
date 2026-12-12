@@ -248,4 +248,38 @@ mod tests {
         let got = s.get_note(&note.id).unwrap();
         assert_eq!(got.folder_id, None);
     }
+
+    /// Deleting a folder removes the whole subtree of folders but never a
+    /// note, at any depth, and leaves a sibling folder and its notes alone.
+    #[test]
+    fn deleting_a_folder_removes_the_subtree_and_keeps_every_note() {
+        let (_dir, s) = test_storage();
+        let root = s.create_folder("Clients", None).unwrap();
+        let mid = s.create_folder("Acme", Some(&root.id)).unwrap();
+        let leaf = s.create_folder("2026", Some(&mid.id)).unwrap();
+        let sibling = s.create_folder("Internal", None).unwrap();
+        let notes: Vec<_> = [&root, &mid, &leaf]
+            .iter()
+            .map(|f| s.create_note("Kickoff", Some(&f.id)).unwrap().id)
+            .collect();
+        let other = s.create_note("Retro", Some(&sibling.id)).unwrap();
+
+        s.delete_folder(&root.id).unwrap();
+
+        let left: Vec<_> = s
+            .list_folders()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(left, vec![sibling.id.clone()]);
+        for id in &notes {
+            assert_eq!(s.get_note(id).unwrap().folder_id, None, "{id} is unfiled");
+        }
+        assert_eq!(
+            s.get_note(&other.id).unwrap().folder_id,
+            Some(sibling.id.clone())
+        );
+        assert!(s.delete_folder(&root.id).is_err(), "already gone");
+    }
 }

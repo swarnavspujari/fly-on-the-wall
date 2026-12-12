@@ -5,7 +5,7 @@
 //! with a message) when either is missing, so CI without Ollama stays green.
 //! Run it for real with:
 //!
-//!   cargo test --test search_eval -- --nocapture
+//!   cargo test --features harnesses --test search_eval -- --nocapture
 
 use fly_app_lib::embeddings::{doc_prompt, embed_raw, query_prompt, EMBED_MODEL};
 use fly_core::{Speaker, Transcript, TranscriptSegment};

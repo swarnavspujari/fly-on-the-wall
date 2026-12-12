@@ -8,7 +8,7 @@
 //!
 //! PowerShell:
 //!   $env:ANTHROPIC_API_KEY = "sk-ant-..."
-//!   cargo test -p fly-app --test anthropic_live -- --ignored --nocapture --test-threads 1
+//!   cargo test -p fly-app --features harnesses --test anthropic_live -- --ignored --nocapture --test-threads 1
 //!
 //! Optional: FOTW_LIVE_MODELS="claude-sonnet-5-5,claude-haiku-5-5" (default both).
 

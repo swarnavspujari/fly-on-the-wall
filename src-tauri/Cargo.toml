@@ -44,7 +44,7 @@ bzip2.workspace = true
 flate2.workspace = true
 xz2.workspace = true
 hex = "0.4"
-sysinfo = "0.39"
+sysinfo = "0.40"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
@@ -89,6 +89,13 @@ rusqlite.workspace = true
 #   cargo test -p fly-app --features ask-live --test ask_live -- --ignored --nocapture
 [features]
 ask-live = ["dep:fly-evals"]
+# The benchmark harnesses and the #[ignore]d end-to-end / live-service tests
+# in tests/. Off by default, so a plain `cargo test` doesn't compile and link
+# fourteen more binaries that have nothing to run in CI (the Windows and macOS
+# CI legs skip them; the Linux leg builds them with this feature on, so they
+# can't rot). Run one with:
+#   cargo test -p fly-app --features harnesses --test <name> -- --ignored --nocapture
+harnesses = []
 
 [dependencies.fly-evals]
 path = "../evals/runner"
@@ -97,3 +104,59 @@ optional = true
 [[test]]
 name = "ask_live"
 required-features = ["ask-live"]
+
+[[test]]
+name = "accuracy_harness"
+required-features = ["harnesses"]
+
+[[test]]
+name = "anthropic_live"
+required-features = ["harnesses"]
+
+[[test]]
+name = "clean_machine_extract_e2e"
+required-features = ["harnesses"]
+
+[[test]]
+name = "compress_e2e"
+required-features = ["harnesses"]
+
+[[test]]
+name = "contention_bench"
+required-features = ["harnesses"]
+
+[[test]]
+name = "extraction_runaway_live"
+required-features = ["harnesses"]
+
+[[test]]
+name = "llm_bench"
+required-features = ["harnesses"]
+
+[[test]]
+name = "non_ascii_sidecar_e2e"
+required-features = ["harnesses"]
+
+[[test]]
+name = "ollama_issues"
+required-features = ["harnesses"]
+
+[[test]]
+name = "pipeline_e2e"
+required-features = ["harnesses"]
+
+[[test]]
+name = "polish_harness"
+required-features = ["harnesses"]
+
+[[test]]
+name = "rediarize_e2e"
+required-features = ["harnesses"]
+
+[[test]]
+name = "scheduling_e2e"
+required-features = ["harnesses"]
+
+[[test]]
+name = "search_eval"
+required-features = ["harnesses"]

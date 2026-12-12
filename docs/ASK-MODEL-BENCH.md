@@ -390,7 +390,7 @@ FOTW_ASK_LIVE_QUIET_MAX_S=600 FOTW_ASK_LIVE_COLD_EVERY=1 ...
 
 # Ollama issues (raw API)
 FOTW_OLLAMA_ISSUES_MODELS=gemma4:12b-it-qat,qwen3.5:9b FOTW_OLLAMA_ISSUES_RUNS=3 \
-  cargo test -p fly-app --test ollama_issues -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test ollama_issues -- --ignored --nocapture
 
 # Score: copy a model's replays into evals/suites/ask_contract/replays/<model>/ (locally, never commit), then
 cargo run -p fly-evals -- --suite ask_contract

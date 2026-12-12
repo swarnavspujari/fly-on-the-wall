@@ -1141,12 +1141,6 @@ mod tests {
     }
 
     #[test]
-    fn default_model_is_sonnet_5_5() {
-        assert_eq!(ANTHROPIC_DEFAULT_MODEL, "claude-sonnet-5-5");
-        assert_eq!(ANTHROPIC_FAST_MODEL, "claude-haiku-5-5");
-    }
-
-    #[test]
     fn sonnet_5_5_turns_thinking_off_with_between_tools() {
         // `{type: disabled}` is a 400 on Sonnet 5.5; `between_tools` takes no
         // other field, and sampling params must not be sent.

@@ -14,7 +14,7 @@
   whisper.cpp sidecar → sherpa-onnx diarization → aligner → storage. Asserts WER < 25 %
   (measured: 5.4 %), exactly 2 speakers, correct line attribution, and searchable persistence.
   Heavy + needs downloaded artifacts, so it's `#[ignore]`d in CI; run locally with:
-  `cargo test -p fly-app --test pipeline_e2e -- --ignored --nocapture`
+  `cargo test -p fly-app --features harnesses --test pipeline_e2e -- --ignored --nocapture`
   (artifacts are hardlinked from `%APPDATA%/FlyOnTheWall`; the test skips if absent).
   `FLYONTHEWALL_E2E_GPU=1` runs it through the pinned Vulkan GPU engine instead (combine with
   `GGML_VK_VISIBLE_DEVICES=<n>` to pick the GPU); the same file also carries
@@ -47,6 +47,20 @@
   `fly-mcp` binary against a seeded data dir and asserts `search_notes`/`get_note` return the
   expected resources over actual stdio.
 
+## Harnesses and manual tests (`harnesses` feature)
+
+The benchmark harnesses and the `#[ignore]`d end-to-end and live-service tests in
+`src-tauri/tests/` sit behind the `harnesses` cargo feature (`required-features` in
+`src-tauri/Cargo.toml`), so a plain `cargo test` does not compile or link them:
+`accuracy_harness`, `anthropic_live`, `clean_machine_extract_e2e`, `compress_e2e`,
+`contention_bench`, `extraction_runaway_live`, `llm_bench`, `non_ascii_sidecar_e2e`,
+`ollama_issues`, `pipeline_e2e`, `polish_harness`, `rediarize_e2e`, `scheduling_e2e` and
+`search_eval`. Add the feature to run one, e.g.
+`cargo test -p fly-app --features harnesses --test contention_bench -- --ignored --nocapture`.
+`ask_live` has its own feature, `ask-live`. The harness helper tests (the DER, VTT,
+normalizer and run-stats tests in `accuracy_harness`, and `llm_bench`'s fixture check) run in
+CI on Linux, which builds both features; clippy lints them on every OS.
+
 ## CI
 
 Every push: ESLint + Prettier check, `tsc` typecheck, frontend build, rustfmt check, clippy
@@ -57,6 +71,11 @@ the updater key (NSIS on Windows, `.app.tar.gz` on macOS, AppImage on Linux) and
 job merges the four platform entries into `latest.json` for the in-app auto-updater
 (requires the `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)` secrets — see README "Cutting a
 release"). `main` stays green.
+
+Only the Linux leg runs everything: it also builds and tests the `harnesses` and `ask-live`
+features, and runs the slow platform-independent `fly-evals` scorer test that Windows and
+macOS skip. The Monday scheduled run builds the whole Rust matrix on `main` to keep its cache
+warm.
 
 ## Manual checklist (run before tagging a milestone)
 

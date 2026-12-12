@@ -1962,6 +1962,66 @@ mod tests {
         assert_eq!(saved, "[]", "everything was removed again");
     }
 
+    /// A meeting with a finished recording on disk: its folder, the note and
+    /// a transcript, so a delete has rows and files to take away.
+    fn recorded_meeting(state: &AppState, dir: &std::path::Path, label: &str) -> (String, String) {
+        let rel = format!("recordings/{label}");
+        std::fs::create_dir_all(dir.join(&rel)).unwrap();
+        std::fs::write(dir.join(&rel).join("recording.mixed.wav"), b"RIFF").unwrap();
+        let id = meeting_with_transcript(state);
+        let storage = state.storage.lock().unwrap();
+        storage
+            .end_meeting(
+                &id,
+                &fly_core::RecordingRef {
+                    mic_path: None,
+                    system_path: None,
+                    mixed_path: Some(format!("{rel}/recording.mixed.wav")),
+                    playback_path: None,
+                    duration_ms: 1000,
+                },
+            )
+            .unwrap();
+        let note_id = storage.get_meeting(&id).unwrap().note_id;
+        (note_id, id)
+    }
+
+    /// Deleting a note that nothing is working on takes everything that
+    /// belongs to it, the queued transcription included, and leaves another
+    /// note's meeting and recording alone.
+    #[test]
+    fn deleting_an_idle_note_takes_its_meeting_recording_and_queued_job_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (doomed_note, doomed) = recorded_meeting(&state, dir.path(), "doomed");
+        let (kept_note, kept) = recorded_meeting(&state, dir.path(), "kept");
+        let (_events, sink) = collecting();
+        enqueue(&state, &sink, &doomed).unwrap();
+        assert_eq!(stage_of(&state, &doomed).as_deref(), Some(WAITING_STAGE));
+
+        crate::commands::delete_note_with(&state, &|_| {}, &doomed_note).unwrap();
+
+        let storage = state.storage.lock().unwrap();
+        assert!(storage.get_note(&doomed_note).is_err());
+        assert!(storage.get_meeting(&doomed).is_err());
+        assert!(storage.get_transcript(&doomed).unwrap().is_none());
+        assert!(
+            storage.transcription_job(&doomed).unwrap().is_none(),
+            "the queued transcription is cancelled, not left to run on nothing"
+        );
+        assert!(!dir.path().join("recordings/doomed").exists());
+        // the other note is untouched
+        assert!(storage.get_note(&kept_note).is_ok());
+        assert!(storage.get_meeting(&kept).is_ok());
+        assert!(storage.get_transcript(&kept).unwrap().is_some());
+        assert!(dir
+            .path()
+            .join("recordings/kept/recording.mixed.wav")
+            .exists());
+        drop(storage);
+        assert_eq!(stage_of(&state, &doomed), None, "no stage left behind");
+    }
+
     /// The notice must not keep counting a meeting once it is deleted.
     #[test]
     fn deleting_a_note_clears_what_the_notice_counted_for_its_meeting() {

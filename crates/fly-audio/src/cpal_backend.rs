@@ -26,6 +26,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::gaps::{ChannelKind, Gap, GapTracker, Packet, BACKLOG_SANE_NS};
 use crate::mix::{write_mixdown, write_playback_mix};
 use crate::sink::{self, ChannelProducer, ChannelSink, ChannelStats, WriterThread};
+#[cfg(target_os = "windows")]
+use crate::win_volume::silenced_by;
 use crate::{
     AudioCapture, AudioDevice, AudioError, CaptureConfig, CaptureHealthReport, CaptureOutput,
     CaptureSession, CaptureState, Result,
@@ -79,28 +81,6 @@ impl AudioCapture for CpalAudioCapture {
         cfg!(any(target_os = "windows", target_os = "linux"))
     }
 
-    fn capture_warnings(&self) -> Vec<String> {
-        #[allow(unused_mut)] // only the Windows volume check pushes
-        let mut warnings = Vec::new();
-        #[cfg(target_os = "windows")]
-        if let Some((volume, muted)) = crate::win_volume::default_output_volume() {
-            if muted {
-                warnings.push(
-                    "System output is muted — the other participants' audio will record as \
-                     silence. Unmute your speakers."
-                        .to_string(),
-                );
-            } else if volume < 0.01 {
-                warnings.push(
-                    "System volume is at 0% — the other participants' audio will record as \
-                     silence. Raise your system volume."
-                        .to_string(),
-                );
-            }
-        }
-        warnings
-    }
-
     fn start(&self, cfg: CaptureConfig) -> Result<Box<dyn CaptureSession>> {
         std::fs::create_dir_all(&cfg.out_dir)?;
         let clock = Arc::new(Clock::new());
@@ -128,6 +108,8 @@ impl AudioCapture for CpalAudioCapture {
             state: CaptureState::Recording,
             warnings,
             health,
+            #[cfg(target_os = "windows")]
+            output: Default::default(),
         }))
     }
 }
@@ -147,6 +129,9 @@ struct CpalSession {
     warnings: Vec<String>,
     /// Dynamic capture health, re-evaluated on every `warnings()` poll.
     health: CaptureHealth,
+    /// Whether a muted / 0% output matters on this device.
+    #[cfg(target_os = "windows")]
+    output: std::sync::Mutex<crate::win_volume::OutputWatch>,
 }
 
 /// Dynamic capture health readable from the session while the audio thread
@@ -306,6 +291,19 @@ impl CaptureSession for CpalSession {
     fn warnings(&self) -> Vec<String> {
         let mut all = self.warnings.clone();
         all.extend(self.health.warnings());
+        #[cfg(target_os = "windows")]
+        if let Some((system, _)) = &self.health.system {
+            let silenced =
+                crate::win_volume::default_output_volume().and_then(|(v, m)| silenced_by(v, m));
+            let mut watch = self.output.lock().unwrap_or_else(|e| e.into_inner());
+            all.extend(
+                watch
+                    .observe(silenced, self.clock.elapsed_ms(), |at| {
+                        system.heard_since(at)
+                    })
+                    .map(|s| s.warning().to_string()),
+            );
+        }
         all
     }
 

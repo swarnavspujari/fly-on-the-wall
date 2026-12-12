@@ -5,7 +5,7 @@
 //!
 //! Needs the same artifacts as pipeline_e2e (hardlinked, read-only, from
 //! %APPDATA%/FlyOnTheWall), so it is `#[ignore]`d:
-//!   cargo test -p fly-app --test compress_e2e -- --ignored --nocapture
+//!   cargo test -p fly-app --features harnesses --test compress_e2e -- --ignored --nocapture
 //!
 //! Corpus: three meetings built from the committed two-voice fixture
 //! (two-channel at 48/44.1 kHz, mic-only, a media import). Extra meetings:

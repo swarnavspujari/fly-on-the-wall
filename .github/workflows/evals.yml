@@ -64,7 +64,7 @@ jobs:
     steps:
       # Depth 2: on pull_request HEAD is GitHub's merge commit, so
       # HEAD^1..HEAD is exactly what the PR changes.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -138,7 +138,7 @@ jobs:
         if: steps.gate.outputs.run != 'true'
         run: echo "No change to evals/ or the crates it measures; the evals were not run." | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.gate.outputs.run == 'true'
         with:
           toolchain: stable

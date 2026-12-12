@@ -598,9 +598,17 @@ pub fn is_executable_attachment(path: &std::path::Path) -> bool {
         "application",
         "settingcontent-ms",
     ];
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| EXEC.contains(&e.to_ascii_lowercase().as_str()))
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    // Windows drops trailing dots and spaces when it resolves a name, so
+    // "setup.exe." and "setup.exe " run as setup.exe; Path::extension() sees
+    // no extension (or "exe ") there. A name that is only an extension
+    // (".exe") has no extension to Path::extension() either, but Windows
+    // treats it as one.
+    let name = name.trim_end_matches(['.', ' ']);
+    name.rsplit_once('.')
+        .map(|(_, e)| EXEC.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
 }
 
@@ -847,5 +855,111 @@ mod delete_guard_tests {
     fn other_notes_and_idle_times_are_fine() {
         assert!(allowed("n2", Some("n1")).is_ok());
         assert!(allowed("n1", None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod attachment_guard_tests {
+    use super::is_executable_attachment as exec;
+    use std::path::Path;
+
+    fn blocked(name: &str) -> bool {
+        exec(Path::new(&format!("attachments/n1/{name}")))
+    }
+
+    #[test]
+    fn programs_and_scripts_are_blocked() {
+        for name in [
+            "setup.exe",
+            "run.bat",
+            "run.cmd",
+            "script.ps1",
+            "macro.vbs",
+            "tool.msi",
+            "link.lnk",
+            "page.hta",
+            "Thing.app",
+            "go.command",
+            "run.sh",
+            "lib.dll",
+            "x.appref-ms",
+            "x.settingcontent-ms",
+        ] {
+            assert!(blocked(name), "{name} must not be opened");
+        }
+    }
+
+    #[test]
+    fn the_case_of_the_extension_does_not_matter() {
+        for name in ["SETUP.EXE", "Run.Bat", "script.Ps1", "Thing.APP", "x.ScR"] {
+            assert!(blocked(name), "{name} must not be opened");
+        }
+    }
+
+    #[test]
+    fn only_the_last_extension_counts() {
+        // a document name in front of a program extension is still a program
+        for name in [
+            "invoice.pdf.exe",
+            "notes.txt.bat",
+            "photo.jpg.ps1",
+            "a.b.c.sh",
+        ] {
+            assert!(blocked(name), "{name} must not be opened");
+        }
+        // and a program name in front of a document extension is a document
+        for name in ["setup.exe.txt", "run.bat.pdf", "x.sh.md"] {
+            assert!(!blocked(name), "{name} is a document");
+        }
+    }
+
+    #[test]
+    fn a_name_windows_trims_does_not_hide_the_program() {
+        // Windows ignores trailing dots and spaces, so these all run as .exe/.bat
+        for name in [
+            "setup.exe.",
+            "setup.exe..",
+            "setup.exe ",
+            "setup.exe . ",
+            "run.BAT.",
+            "invoice.pdf.exe.",
+        ] {
+            assert!(blocked(name), "{name:?} must not be opened");
+        }
+        // a name that is only an extension still has that extension
+        for name in [".exe", ".bat", ".PS1", ".lnk"] {
+            assert!(blocked(name), "{name:?} must not be opened");
+        }
+        // trimming doesn't turn documents into programs
+        for name in [
+            "notes.",
+            "notes.txt.",
+            "report.pdf ",
+            ". ",
+            ".",
+            ".gitignore",
+        ] {
+            assert!(!blocked(name), "{name:?} is not a program");
+        }
+    }
+
+    #[test]
+    fn documents_media_and_extensionless_files_open_normally() {
+        for name in [
+            "minutes.pdf",
+            "photo.JPG",
+            "clip.mp4",
+            "sheet.xlsx",
+            "notes.md",
+            "README",
+            "archive.tar.gz",
+        ] {
+            assert!(!blocked(name), "{name} is not a program");
+        }
+        // a program-looking directory name doesn't taint the file inside it
+        assert!(!exec(Path::new("attachments/n1/tools.exe/readme.txt")));
+        // no file name at all
+        assert!(!exec(Path::new("")));
+        assert!(!exec(Path::new("attachments/n1/..")));
     }
 }

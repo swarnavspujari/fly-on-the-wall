@@ -7,7 +7,7 @@
 //! `FLY_TEST_APP_DATA`). Everything they write goes to a temp folder whose
 //! name contains non-ASCII characters. Run locally with:
 //!
-//!   cargo test -p fly-app --test non_ascii_sidecar_e2e -- --ignored --nocapture --test-threads=1
+//!   cargo test -p fly-app --features harnesses --test non_ascii_sidecar_e2e -- --ignored --nocapture --test-threads=1
 
 #![cfg(windows)]
 

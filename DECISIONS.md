@@ -425,3 +425,13 @@ Running log of technical decisions, newest last. Format: date — decision — w
   (`backup.notice_version`), and the compression job's wording no longer claims anything was
   upgraded. The startup screen shows the size being copied and the time so far after 3 s,
   since a 1 GB copy reports no progress.
+- **2026-12-12 — Loopback stays on the endpoint; the mute warning has to be earned.** Measured
+  on a laptop speaker with hardware volume: endpoint loopback records at full level at 0 %
+  and muted, so the 2026-07-02 entry above isn't true of every device. Only the app's own
+  volume in the Windows mixer lowered it. Process loopback was level-exact too, but zeroed
+  200 ms of a steady tone in 2 of 8 runs while another stream started or stopped, with no
+  discontinuity flag or timestamp jump, so we could not report it as lost audio; not adopted.
+  Scaling by the endpoint volume was rejected as well: it would over-amplify wherever
+  loopback already ignores the volume. Outputs with software volume weren't measured. The
+  muted / 0 % warning now says "may", and stops for a recording once its system channel has
+  heard sound while the output was silenced.
