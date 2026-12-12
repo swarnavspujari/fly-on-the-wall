@@ -9,6 +9,7 @@
 //! Artifacts are hardlinked from the real FlyOnTheWall data dir (%APPDATA%/FlyOnTheWall);
 //! the test skips (passes with a notice) when they are not installed.
 
+use fly_app_lib::gpu;
 use fly_app_lib::pipeline;
 use fly_app_lib::state::AppState;
 use fly_core::RecordingRef;
@@ -101,10 +102,9 @@ fn golden_fixture_transcribes_and_diarizes() {
     }
 
     // FLYONTHEWALL_E2E_GPU=1 runs the golden fixture through the Vulkan GPU engine
-    // instead of CPU (needs the whisper-bin-vulkan artifact installed; pick
-    // the GPU with GGML_VK_VISIBLE_DEVICES). A pre-seeded "gpu" verdict
-    // skips the in-pipeline benchmark so the test exercises decode, not the
-    // gate.
+    // instead of CPU (needs the whisper-bin-vulkan artifact installed). The
+    // first GPU Automatic would try is chosen by name, which skips the
+    // in-pipeline speed test so the test exercises decode, not the gate.
     let gpu = std::env::var("FLYONTHEWALL_E2E_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
     if gpu
         && fly_app_lib::models::artifact("whisper-bin-vulkan")
@@ -139,6 +139,12 @@ fn golden_fixture_transcribes_and_diarizes() {
     )
     .unwrap();
 
+    let best_gpu = if gpu {
+        first_gpu(&state)
+    } else {
+        String::new()
+    };
+
     // fixture as a single mixed track (the import path: diarize whole track)
     let (meeting_id, fixture_ok) = {
         let storage = state.storage.lock().unwrap();
@@ -149,13 +155,7 @@ fn golden_fixture_transcribes_and_diarizes() {
         // Deterministic engine selection: this test validates one specific
         // path, never whichever verdict this machine's benchmark would give.
         if gpu {
-            storage.set_setting("asr.use_gpu", "true").unwrap();
-            storage
-                .set_setting(
-                    "asr.gpu_bench",
-                    r#"{"verdict":"gpu","reason":"forced by pipeline_e2e","gpu_secs":null,"cpu_secs":null,"model_id":"ggml-small-q5_1"}"#,
-                )
-                .unwrap();
+            gpu::set_choice(&storage, &gpu::Choice::Named(best_gpu.clone())).unwrap();
         } else {
             storage.set_setting("asr.use_gpu", "false").unwrap();
         }
@@ -309,6 +309,15 @@ fn gpu_failure_falls_back_to_cpu() {
     let fake_gpu_exe = data_dir.join(probe("whisper-bin-vulkan"));
     std::fs::create_dir_all(fake_gpu_exe.parent().unwrap()).unwrap();
     std::fs::write(&fake_gpu_exe, b"not an executable").unwrap();
+    // complete otherwise, or it would be downloaded again
+    for dll in [
+        "ggml-vulkan.dll",
+        "ggml-base.dll",
+        "ggml.dll",
+        "whisper.dll",
+    ] {
+        std::fs::write(fake_gpu_exe.with_file_name(dll), b"x").unwrap();
+    }
 
     let state = AppState::init_with(
         data_dir.clone(),
@@ -322,13 +331,14 @@ fn gpu_failure_falls_back_to_cpu() {
         storage
             .set_setting("asr.model_id", "ggml-small-q5_1")
             .unwrap();
-        storage.set_setting("asr.use_gpu", "true").unwrap();
+        // A card listed earlier: the broken build can't list any itself.
         storage
             .set_setting(
-                "asr.gpu_bench",
-                r#"{"verdict":"gpu","reason":"forced by gpu_failure_falls_back_to_cpu","gpu_secs":null,"cpu_secs":null,"model_id":"ggml-small-q5_1"}"#,
+                gpu::DEVICES_KEY,
+                r#"[{"id":"Some GPU","name":"Some GPU","kind":"dedicated","memory_mb":null,"index":0}]"#,
             )
             .unwrap();
+        gpu::set_choice(&storage, &gpu::Choice::Named("Some GPU".into())).unwrap();
         let note = storage.create_note("Fallback test", None).unwrap();
         let meeting = storage
             .create_meeting("Fallback test", &note.id, &[])
@@ -376,19 +386,301 @@ fn gpu_failure_falls_back_to_cpu() {
         "fallback transcript should contain real segments"
     );
 
-    // the machine is re-pinned to CPU for future meetings
-    let bench = {
+    // the failure is remembered, and a first one doesn't pause the GPU
+    let storage = state.storage.lock().unwrap();
+    let hardware = gpu::hardware(&storage);
+    let fault = hardware.fault.expect("the failed GPU run is shown");
+    assert_eq!(fault.device_name, "Some GPU");
+    assert_eq!(fault.finished_on, "cpu");
+    assert!(!fault.paused);
+}
+
+/// The GPU Automatic would try first on this computer.
+#[cfg(windows)]
+fn first_gpu(state: &AppState) -> String {
+    let gpus = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(gpu::refresh_devices(state))
+        .expect("the Vulkan build lists the graphics cards");
+    eprintln!("graphics cards: {gpus:#?}");
+    gpus.first().expect("a graphics card").id.clone()
+}
+
+#[cfg(not(windows))]
+fn first_gpu(_: &AppState) -> String {
+    "auto".into()
+}
+
+/// Automatic on this computer, from nothing: list the GPUs, time them against
+/// the CPU, transcribe on the first one that wins. Run it with
+/// GGML_VK_VISIBLE_DEVICES unset and set: the outcome must be the same.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a GPU and whisper/whisper-vulkan/sherpa artifacts; run with --ignored"]
+fn automatic_transcribes_on_the_first_gpu() {
+    let real_data = dirs::data_dir().unwrap().join("FlyOnTheWall");
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+    for sub in [
+        "bin/whisper",
+        "bin/whisper-vulkan",
+        "bin/sherpa",
+        "models/diarize",
+    ] {
+        link_tree(&real_data.join(sub), &data_dir.join(sub)).unwrap();
+    }
+    const MODEL: &str = "ggml-small-q5_1";
+    let model = format!("models/asr/{MODEL}.bin");
+    std::fs::create_dir_all(data_dir.join("models/asr")).unwrap();
+    std::fs::hard_link(real_data.join(&model), data_dir.join(&model)).unwrap();
+    let state = AppState::init_with(
+        data_dir.clone(),
+        std::sync::Arc::new(fly_secrets::MemorySecretStore::default()),
+    )
+    .unwrap();
+    let meeting_id = {
         let storage = state.storage.lock().unwrap();
-        storage.get_setting("asr.gpu_bench").unwrap().unwrap()
+        storage.set_setting("asr.model_id", MODEL).unwrap();
+        // what an older version left behind: measured on whichever GPU was 0
+        storage
+            .set_setting(
+                gpu::BENCH_KEY,
+                r#"{"verdict":"cpu","reason":"benchmark","gpu_secs":24.0,"cpu_secs":1.0,"model_id":"ggml-small-q5_1"}"#,
+            )
+            .unwrap();
+        let note = storage.create_note("Automatic", None).unwrap();
+        let meeting = storage.create_meeting("Automatic", &note.id, &[]).unwrap();
+        let rec_dir = data_dir.join("recordings").join(&meeting.id);
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/meeting-fixture.wav");
+        std::fs::copy(&fixture, rec_dir.join("recording.mixed.wav")).unwrap();
+        storage
+            .end_meeting(
+                &meeting.id,
+                &RecordingRef {
+                    mic_path: None,
+                    system_path: None,
+                    mixed_path: Some(format!("recordings/{}/recording.mixed.wav", meeting.id)),
+                    playback_path: None,
+                    duration_ms: 27_540,
+                },
+            )
+            .unwrap();
+        meeting.id
     };
-    let bench: serde_json::Value = serde_json::from_str(&bench).unwrap();
-    assert_eq!(bench["verdict"], "cpu", "verdict should re-pin to cpu");
-    assert!(
-        bench["reason"]
-            .as_str()
+    let transcript = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(pipeline::run_with(
+            &state,
+            &|p: pipeline::PipelineProgress| {
+                eprintln!("stage: {} {}", p.stage, p.detail.unwrap_or_default())
+            },
+            &|p: fly_app_lib::models::ModelProgress| eprintln!("model: {}", p.stage),
+            &meeting_id,
+        ))
+        .unwrap();
+    let hardware = gpu::hardware(&state.storage.lock().unwrap());
+    eprintln!("{hardware:#?}");
+    if hardware.devices.len() < 2 {
+        eprintln!("SKIP: this check needs two graphics cards");
+        return;
+    }
+    assert_eq!(hardware.devices[0].kind, gpu::GpuKind::Dedicated);
+    assert_eq!(hardware.tests.len(), hardware.devices.len());
+    let first = hardware
+        .tests
+        .iter()
+        .find(|t| t.device_id == hardware.devices[0].id)
+        .unwrap();
+    assert!(first.gpu_wins);
+    // A GPU run only succeeds on the very device it was given
+    // (fly_asr::vulkan::check_used), so this says which one it was.
+    assert_eq!(transcript.engine, "whisper.cpp-vulkan");
+    assert!(hardware.fault.is_none());
+}
+
+/// A scratch app with this computer's engines and one recording of the
+/// fixture. The files are hard links: replace them, never write into them.
+#[cfg(windows)]
+struct Scratch {
+    dir: tempfile::TempDir,
+    state: AppState,
+    meeting_id: String,
+}
+
+#[cfg(windows)]
+impl Scratch {
+    const MODEL: &str = "ggml-small-q5_1";
+
+    fn new() -> Self {
+        let real_data = dirs::data_dir().unwrap().join("FlyOnTheWall");
+        let dir = tempfile::tempdir().unwrap();
+        for sub in [
+            "bin/whisper",
+            "bin/whisper-vulkan",
+            "bin/sherpa",
+            "models/diarize",
+        ] {
+            link_tree(&real_data.join(sub), &dir.path().join(sub)).unwrap();
+        }
+        let model = format!("models/asr/{}.bin", Self::MODEL);
+        std::fs::create_dir_all(dir.path().join("models/asr")).unwrap();
+        std::fs::hard_link(real_data.join(&model), dir.path().join(&model)).unwrap();
+        let state = AppState::init_with(
+            dir.path().to_path_buf(),
+            std::sync::Arc::new(fly_secrets::MemorySecretStore::default()),
+        )
+        .unwrap();
+        let storage = state.storage.lock().unwrap();
+        storage.set_setting("asr.model_id", Self::MODEL).unwrap();
+        let note = storage.create_note("Scratch", None).unwrap();
+        let meeting_id = storage.create_meeting("Scratch", &note.id, &[]).unwrap().id;
+        let rec_dir = dir.path().join("recordings").join(&meeting_id);
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/meeting-fixture.wav");
+        std::fs::copy(&fixture, rec_dir.join("recording.mixed.wav")).unwrap();
+        let recording = RecordingRef {
+            mic_path: None,
+            system_path: None,
+            mixed_path: Some(format!("recordings/{meeting_id}/recording.mixed.wav")),
+            playback_path: None,
+            duration_ms: 27_540,
+        };
+        storage.end_meeting(&meeting_id, &recording).unwrap();
+        drop(storage);
+        Self {
+            dir,
+            state,
+            meeting_id,
+        }
+    }
+
+    fn vulkan_cli(&self) -> std::path::PathBuf {
+        self.dir.path().join(probe("whisper-bin-vulkan"))
+    }
+
+    /// The engine that transcribed the recording, the GPU state afterwards and
+    /// the details the run showed.
+    fn run(&self) -> (String, gpu::Hardware, Vec<String>) {
+        let started = std::time::Instant::now();
+        let details = std::sync::Mutex::new(Vec::new());
+        let transcript = tokio::runtime::Runtime::new()
             .unwrap()
-            .starts_with("runtime-failure"),
-        "reason should record the runtime failure, got {}",
-        bench["reason"]
+            .block_on(pipeline::run_with(
+                &self.state,
+                &|p: pipeline::PipelineProgress| {
+                    let detail = p.detail.unwrap_or_default();
+                    eprintln!("{:?} {} {detail}", started.elapsed(), p.stage);
+                    details.lock().unwrap().push(detail);
+                },
+                &|_| {},
+                &self.meeting_id,
+            ))
+            .unwrap();
+        assert!(!transcript.segments.is_empty());
+        let hardware = gpu::hardware(&self.state.storage.lock().unwrap());
+        eprintln!("{} {hardware:#?}", transcript.engine);
+        (transcript.engine, hardware, details.into_inner().unwrap())
+    }
+
+    /// Put a program that hangs in place of the Vulkan whisper-cli. Asked for
+    /// the list of GPUs (no `-dev`) it answers, unless `always`.
+    fn plant_hanging_cli(&self, always: bool) {
+        let source = self.dir.path().join("hang.rs");
+        std::fs::write(
+            &source,
+            format!(
+                r#"fn main() {{
+                    if !{always} && !std::env::args().any(|a| a == "-dev") {{
+                        eprintln!("ggml_vulkan: 0 = Hanging GPU (D) | uma: 0 | fp16: 1");
+                        eprintln!("whisper_init_from_file: loading model from 'x'");
+                        std::process::exit(3);
+                    }}
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }}"#
+            ),
+        )
+        .unwrap();
+        let exe = self.vulkan_cli();
+        std::fs::remove_file(&exe).unwrap(); // a link to the real one
+        let built = std::process::Command::new("rustc")
+            .args([source.as_os_str(), "-o".as_ref(), exe.as_os_str()])
+            .status()
+            .unwrap();
+        assert!(built.success());
+    }
+}
+
+/// Security software removed only ggml-vulkan.dll: whisper then lists no GPU
+/// and exits like always. The build is downloaded again, once.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a GPU, artifacts and the network (17 MB); run with --ignored"]
+fn a_missing_vulkan_dll_is_repaired_once() {
+    let app = Scratch::new();
+    let dll = app.vulkan_cli().with_file_name("ggml-vulkan.dll");
+    std::fs::remove_file(&dll).unwrap();
+    let (engine, hardware, _) = app.run();
+    assert!(dll.exists());
+    assert_eq!(engine, "whisper.cpp-vulkan");
+    assert!(hardware.off.is_none());
+
+    // removed again: no second download, the CPU, and what's known stays known
+    std::fs::remove_file(&dll).unwrap();
+    for told in [true, false] {
+        let (engine, after, _) = app.run();
+        assert!(!dll.exists());
+        assert_eq!(engine, "whisper.cpp");
+        assert_eq!(after.off.unwrap().cause, gpu::OffCause::Damaged);
+        assert_eq!(after.devices, hardware.devices);
+        assert_eq!(after.tests.len(), hardware.tests.len());
+        let storage = app.state.storage.lock().unwrap();
+        assert_eq!(gpu::off_notice(&storage).is_some(), told);
+        gpu::dismiss_off_notice(&storage).unwrap();
+    }
+}
+
+/// A driver that hangs is given up on, wherever it hangs.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs whisper/sherpa artifacts and rustc, takes 10 minutes; run with --ignored"]
+fn a_hung_gpu_does_not_hold_up_the_queue() {
+    // while listing: no GPU run is even started
+    let app = Scratch::new();
+    app.plant_hanging_cli(true);
+    let (engine, hardware, details) = app.run();
+    assert_eq!(engine, "whisper.cpp");
+    assert_eq!(hardware.off.unwrap().cause, gpu::OffCause::Listing);
+    assert!(hardware.fault.is_none());
+    assert!(!details.iter().any(|d| d.starts_with("GPU")));
+
+    // while timing it, and the CPU finishes the recording
+    let app = Scratch::new();
+    app.plant_hanging_cli(false);
+    let (engine, hardware, details) = app.run();
+    assert_eq!(engine, "whisper.cpp");
+    assert!(details
+        .iter()
+        .any(|d| d == "Hanging GPU failed the speed test"));
+    let fault = hardware.fault.unwrap();
+    assert_eq!(
+        (fault.device_id.as_str(), fault.finished_on.as_str()),
+        ("Hanging GPU", "cpu")
+    );
+    assert_eq!(hardware.off.unwrap().cause, gpu::OffCause::Failed);
+
+    // while transcribing
+    let choice = gpu::Choice::Named("Hanging GPU".into());
+    gpu::set_choice(&app.state.storage.lock().unwrap(), &choice).unwrap();
+    let (engine, hardware, details) = app.run();
+    assert_eq!(engine, "whisper.cpp");
+    assert!(details
+        .iter()
+        .any(|d| d.starts_with("GPU transcription failed")));
+    assert!(
+        !hardware.fault.unwrap().paused,
+        "a new choice starts afresh"
     );
 }

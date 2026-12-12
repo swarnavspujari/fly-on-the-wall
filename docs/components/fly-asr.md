@@ -17,6 +17,7 @@ The crate returns only words with timestamps. Speaker turns come from [fly-diari
 - `crates/fly-asr/Cargo.toml`: deps (fly-audio, fly-core, reqwest, hound, tokio, uuid).
 - `crates/fly-asr/src/lib.rs`: the trait, `AsrError` and its string markers, options/progress/cancel types, and the non-speech token filters.
 - `crates/fly-asr/src/batch.rs`: `transcribe_batched`, the VAD-batched decode loop shared by the local sidecar engines (speech spans, ≤ 120 s batches, normalization, map-back, checkpoints, progress, cancel), plus `split_long_spans`, which cuts over-long spans at their quietest point.
+- `crates/fly-asr/src/vulkan.rs`: ggml's device list, selecting a GPU and checking that it was used, classifying GPU failures.
 - `crates/fly-asr/src/whisper_cpp.rs`: `WhisperCppEngine` (`run_whisper_cli`, JSON parsing), and the batch planning and progress helpers that `batch.rs` and `groq.rs` reuse.
 - `crates/fly-asr/src/parakeet.rs`: `ParakeetEngine`. It parses the `-ps` token dump on stderr into timed words, re-decodes "holes" the decoder skipped, and drops seam copies. Spans are capped at 120 s, because a single long call silently drops audio.
 - `crates/fly-asr/src/groq.rs`: `GroqEngine` (upload chunking, overlap stitching, quota pacing, local spillover).
@@ -33,7 +34,7 @@ The crate returns only words with timestamps. Speaker turns come from [fly-diari
 | Options and data | `TranscribeOptions { language, prompt, max_context }`, `RawTranscript { language, words, segments }`, `RawSegment` | `lib.rs` |
 | Progress and cancel | `TranscribeProgress { done_ms, total_ms, quota_wait_ms }`, `TranscribeProgressFn`, `CancelFn` | `lib.rs` |
 | Token hygiene | `is_non_speech_token`, `clean_word_text`, `drop_non_speech_spans` | `lib.rs` |
-| whisper.cpp | `WhisperCppEngine { exe, model, threads, force_cpu, resume }` (`id()` is `"whisper.cpp"`), `parse_whisper_json` | `whisper_cpp.rs` |
+| whisper.cpp | `WhisperCppEngine { exe, model, threads, force_cpu, device, resume }` (`id()` is `"whisper.cpp"`), `parse_whisper_json` | `whisper_cpp.rs` |
 | Parakeet (dormant) | `ParakeetEngine { exe, model, threads, force_cpu, resume }` (`id()` is `"parakeet"`), `parse_parakeet_tokens`, `model_tag_for` | `parakeet.rs` |
 | Groq | `GroqEngine { api_key, model, base_url, resume, local_spillover, finished_only }`, `GroqEngine::new`, `GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"`, `parse_groq_verbose_json` | `groq.rs` |
 | Retry policy | `classify_http_failure`, `parse_retry_hint`, `retry_delay`, `spill_to_local`, `QuotaPacer`, and constants (`FREE_TIER_AUDIO_MS_PER_HOUR`, `QUOTA_SAFETY_MARGIN_MS`, `MAX_RATE_LIMIT_WAIT` = 20 min, `SPILL_TO_LOCAL_THRESHOLD_MS` = 30 s) | `retry.rs` |
@@ -74,10 +75,10 @@ The HTTP client is `reqwest::Client::new()` with **no timeout**. The local engin
 ### External processes
 | Process | Args | Notes |
 |---|---|---|
-| `whisper-cli` (CPU build, or the Vulkan/Metal build the app chooses) | `-m <model> -f <chunk.wav> -oj -of <base> -ml 1 -sow -t <threads> -l <lang or auto>`, plus optional `-mc <n>`, `--prompt <p>`, `-ng` (`run_whisper_cli`) | On Windows: `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS`. Stderr device lines are logged at debug. A non-zero exit becomes `AsrError::Engine` with 500 chars of stderr. No timeout. |
+| `whisper-cli` (CPU build, or the Vulkan/Metal build the app chooses) | `-m <model> -f <chunk.wav> -oj -of <base> -ml 1 -sow -t <threads> -l <lang or auto>`, plus optional `-mc <n>`, `--prompt <p>`, `-ng`, `-dev <n>` with `GGML_VK_VISIBLE_DEVICES` removed (`run_whisper_cli`) | On Windows: `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS`. Stderr device lines are logged at debug. A non-zero exit becomes `AsrError::Engine` with 500 chars of stderr. No timeout. |
 | `parakeet-cli` (beside `whisper-cli` in the CPU or Vulkan zip) | `-m <model> -f <chunk.wav> -t <threads> -ps`, plus `-ng` when `force_cpu` | Same Windows flags as `whisper-cli`. Words come from the `-ps` stderr token dump (10 ms ticks). If the CLI reports tokens but none parse, that is an error ("token dump format changed?"). No timeout. |
 
-GPU vs CPU: the crate only knows `force_cpu` (`-ng`). The app chooses the executable and the flag per OS: a benchmark-gated Vulkan build on Windows, guarded Metal on Apple Silicon, otherwise CPU (`pipeline::local_tier_specs` / `local_tiers`). Parakeet tiers, when enabled, go ahead of the whisper chain and never pin whisper's GPU verdict (`pipeline::parakeet_tiers`).
+GPU vs CPU: the crate knows `force_cpu` (`-ng`) and `device`, a Vulkan GPU by index and name; a run that didn't use exactly that GPU fails (`vulkan::check_used`). The app chooses the executable and both per OS: the Vulkan build on the chosen GPUs on Windows, guarded Metal on Apple Silicon, otherwise CPU (`pipeline::local_tier_specs` / `local_tiers`). Parakeet tiers, when enabled, go ahead of the whisper chain and never pin whisper's GPU verdict (`pipeline::parakeet_tiers`).
 
 ### Secrets and keychain entries
 None stored. `GroqEngine.api_key` comes from the caller: the app reads keychain entry `groq_api_key` inside `pipeline::run_with`. It is sent only as a Bearer header and is never logged.

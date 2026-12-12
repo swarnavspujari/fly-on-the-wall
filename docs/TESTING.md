@@ -27,7 +27,7 @@
   `FLYONTHEWALL_HARNESS_DIR` at the folder (optionally `FLYONTHEWALL_HARNESS_MODEL`, and
   `FLYONTHEWALL_HARNESS_MAX_SECS` to trim for fast iteration), or score an already-exported transcript
   JSON without running the pipeline via `FLYONTHEWALL_HARNESS_SCORE_JSON`. `FLYONTHEWALL_HARNESS_GPU=1`
-  forces the Vulkan GPU engine (seeded verdict, no benchmark); `FLYONTHEWALL_HARNESS_GPU=bench`
+  forces the Vulkan GPU engine (the first GPU Automatic would try, no benchmark); `FLYONTHEWALL_HARNESS_GPU=bench`
   enables GPU with no verdict so the real in-pipeline benchmark + gate run. Built to validate the
   anti-hallucination work against a real 1-hour meeting (a 1881×-repetition loop and 68 phantom
   speakers in the baseline).
