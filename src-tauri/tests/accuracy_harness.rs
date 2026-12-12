@@ -6,7 +6,7 @@
 //!
 //! Score an already-exported transcript JSON (no pipeline run):
 //!   FLYONTHEWALL_HARNESS_SCORE_JSON=path\to\meeting.json \
-//!     cargo test -p fly-app --test accuracy_harness -- --ignored --nocapture
+//!     cargo test -p fly-app --features harnesses --test accuracy_harness -- --ignored --nocapture
 //!
 //! Run the pipeline over a recording folder (recording.mic.wav +
 //! recording.system.wav, or a single recording.mixed.wav), optionally
@@ -14,7 +14,7 @@
 //!   FLYONTHEWALL_HARNESS_DIR=path\to\recording-folder \
 //!   FLYONTHEWALL_HARNESS_MODEL=ggml-large-v3-turbo-q5_0 \
 //!   FLYONTHEWALL_HARNESS_MAX_SECS=300 \
-//!     cargo test -p fly-app --test accuracy_harness -- --ignored --nocapture
+//!     cargo test -p fly-app --features harnesses --test accuracy_harness -- --ignored --nocapture
 //!
 //! Score against a reference transcript — a Fathom .txt export or a
 //! Microsoft Teams .vtt transcript (picked by extension) — adds per-channel
@@ -67,7 +67,7 @@
 //!   FLYONTHEWALL_HARNESS_ENGINES=whisper,parakeet \
 //!   FLYONTHEWALL_HARNESS_OUT_DIR=path\outside\repo   # optional
 //!   FLYONTHEWALL_HARNESS_ONLY=fixture-a,fixture-b     # optional
-//!     cargo test -p fly-app --release --test accuracy_harness -- --ignored --nocapture
+//!     cargo test -p fly-app --release --features harnesses --test accuracy_harness -- --ignored --nocapture
 //! Compare mode (table + gates over existing result JSONs, no runs):
 //!   FLYONTHEWALL_HARNESS_COMPARE=path\to\results-dir
 //! A manifest may also name a `teams_dir` (Teams videos + their .vtt,
@@ -84,7 +84,7 @@
 //!   FLYONTHEWALL_HARNESS_GOLD_START=12:00 FLYONTHEWALL_HARNESS_GOLD_SECS=900 \
 //!   FLYONTHEWALL_HARNESS_GOLD_OUT=path\to\corpus\gold\<meeting> \
 //!   FLYONTHEWALL_HARNESS_ENGINE=parakeet          # the draft's engine
-//!     cargo test -p fly-app --release --test accuracy_harness -- --ignored --nocapture
+//!     cargo test -p fly-app --release --features harnesses --test accuracy_harness -- --ignored --nocapture
 //!
 //! Cloud-reference mode (diagnostic only, no local pipeline): transcribe the
 //! mic and system channels with Groq to separate model quality from audio
@@ -92,7 +92,7 @@
 //!   GROQ_API_KEY=... FLYONTHEWALL_HARNESS_GROQ=1 FLYONTHEWALL_HARNESS_DIR=... \
 //!   FLYONTHEWALL_HARNESS_GROQ_MODEL=whisper-large-v3 \
 //!   FLYONTHEWALL_HARNESS_GROQ_CACHE=path\to\cache-dir   # optional per-chunk response cache
-//!     cargo test -p fly-app --test accuracy_harness -- --ignored --nocapture
+//!     cargo test -p fly-app --features harnesses --test accuracy_harness -- --ignored --nocapture
 
 use std::path::{Path, PathBuf};
 

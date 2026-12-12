@@ -133,7 +133,7 @@ None.
 - The mute / 0% / loopback-failed sentences aren't pinned by any Rust test, while the UI classifies them by substring and `devMock.ts` copies them word for word.
 
 ## Changing it safely
-- `cargo test -p fly-audio` runs on every OS but proves nothing about capture. For a backend change, the matching CI leg's `cargo clippy --workspace --all-targets` is the only automated check. Then run `cargo run -p fly-audio --example capture_smoke -- <out_dir>` on real hardware, the `docs/TESTING.md` M2 and M11 items, and on Windows the contention bench (`cargo test -p fly-app --release --test contention_bench -- --ignored --nocapture`, target: 0 gaps > 10 ms, mic drift < 0.1%).
+- `cargo test -p fly-audio` runs on every OS but proves nothing about capture. For a backend change, the matching CI leg's `cargo clippy --workspace --all-targets` is the only automated check. Then run `cargo run -p fly-audio --example capture_smoke -- <out_dir>` on real hardware, the `docs/TESTING.md` M2 and M11 items, and on Windows the contention bench (`cargo test -p fly-app --release --features harnesses --test contention_bench -- --ignored --nocapture`, target: 0 gaps > 10 ms, mic drift < 0.1%).
 - **Callbacks:** keep them wait-free. Anything that can block (file I/O, `Mutex::lock`, allocation, logging) goes to the writer thread or is counted in `ChannelStats` and logged at stop.
 - **Lost-audio sentence:** `lost_audio_warning` is pinned by a Rust test against the classifier keys; change it with `recordingBar.ts`, its tests and devMock's `MOCK_REC_WARNINGS.lost`.
 - **Warning text:** change `cpal_backend.rs` / `tap_messages.rs`, `frontend/src/recordingBar.ts` (classifier) and `devMock.ts` (`MOCK_REC_WARNINGS`) together.

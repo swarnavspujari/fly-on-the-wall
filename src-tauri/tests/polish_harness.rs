@@ -14,7 +14,7 @@
 //!   POLISH_HARNESS_PROVIDER=anthropic \                 # anthropic | ollama (default anthropic)
 //!   POLISH_HARNESS_MODEL=claude-sonnet-5 \              # optional model override
 //!   ANTHROPIC_API_KEY=sk-ant-... \                      # required for anthropic
-//!     cargo test -p fly-app --test polish_harness -- --ignored --nocapture
+//!     cargo test -p fly-app --features harnesses --test polish_harness -- --ignored --nocapture
 
 use std::collections::HashMap;
 
