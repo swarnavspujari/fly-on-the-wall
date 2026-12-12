@@ -9,6 +9,7 @@ This feature turns a Record press into a meeting row plus a meeting folder of pe
 ## Files it owns
 - `src-tauri/src/recording.rs` — `ActiveRecording`, `RecordingStatus`, `MeetingSeed`, `seed_attendees`, `start_recording_impl`, and 11 commands.
 - `src-tauri/src/live.rs` — the live-caption loop (`spawn`/`run`), its engine-agnostic core `LiveCaptioner` (cursors, chunking, transcription → `ChunkOutcome`), `live_engine`, `take_chunk`, `LiveStatus`, and the `live_status` command.
+- `src-tauri/src/caption_guard.rs` — `CaptionGuard`: when captions pause on a busy computer and when they come back (pure, unit-tested).
 - `src-tauri/tests/contention_bench.rs` — the local contention benchmark (spec v2.5 row 3.3b, §4.2a #3); see Tests.
 
 ## Surface area
@@ -26,7 +27,7 @@ This feature turns a Record press into a meeting row plus a meeting folder of pe
 | Pause / resume | Forwarded to the session (cpal pauses its streams; the clock stops). Returns fresh status with warnings. | `recording.rs:197-217` |
 | Status | Async; the UI polls it every 1 s (`App.tsx:300-307`). Session warnings (loopback failed, audio lost on a channel, macOS silent tap) come before backend warnings (Windows mute / 0% volume). | `recording.rs:47-71` |
 | Stop | Takes the session out of state, raises the live stop flag, and runs `session.stop()` (writer drains + finalizes the WAVs; a mic-only capture also gets its mixdown) on a blocking thread. `record_capture_health` writes `recording.capture.json` next to the WAVs and, when ≥ 50 ms of audio was lost, emits `recording:audio_lost`. Converts paths to data-dir-relative. **Writes `recording.manifest.json` + `note.json` before** `end_meeting` (which sets `ended_at` and `recording_json`), then nudges the transcription queue. | `stop_recording`, `record_capture_health` |
-| Live loop | Off when `live.enabled == "false"`. Ensures whisper-cli and `ggml-small-q5_1` (single download attempt) and emits `live:status` ready or unavailable. Then every 5 s: skips while paused, and stops once the recording ends or belongs to another meeting. `LiveCaptioner::tick`: for each channel it reads only the 8–30 s of new samples (seek past what it consumed), resamples to 16 kHz, writes a scratch chunk and transcribes on CPU; the loop emits `live:segment`. After 3 straight failures it emits "unavailable"; a later success flips back to "ready". | `live.rs` `run`, `LiveCaptioner` |
+| Live loop | While `live.enabled` is `"false"` it only reports `off` (read at every look, so it can be switched during a recording). Ensures whisper-cli and `ggml-small-q5_1` (single download attempt) and emits `live:status` ready or unavailable. It looks at the machine every 5 s, and every second while a chunk is being transcribed or captions are stopped: 50 ms of audio lost within 10 s, or a processor averaging 90% or more over 10 s, pauses captions and drops the chunk in hand (its whisper is killed). They come back after 30 s averaging under 75% without such a loss, twice as long after each further pause, up to 5 minutes (back to 30 s after ten minutes without one). A missing or stuck processor reading is ignored. Captions skip to what is being said now (`live:gap`). Every 5 s: skips while the user has paused the recording, and stops once the recording ends or belongs to another meeting. `LiveCaptioner::tick`: for each channel it reads only the 8–30 s of new samples (seek past what it consumed), resamples to 16 kHz, writes a scratch chunk and transcribes on CPU; the loop emits `live:segment`. After 3 straight failures it emits "unavailable"; a later success flips back to "ready". | `live.rs` `run`, `LiveCaptioner` |
 
 **While a capture is active** (`AppState.recording` is `Some`), other work is held back:
 - The transcription queue doesn't start a job (`scheduler.rs:91-100`, `recording_active` at `scheduler.rs:468-470`).
@@ -60,7 +61,8 @@ devMock mirrors all 12 (`devMock.ts:1125-1131,1177-1181,1209-1240,1321-1325,1496
 ### Events
 | Event | Emits / listens | Payload | Counterpart |
 |---|---|---|---|
-| `live:status` | emits (`live.rs:48-51`) | `{meeting_id, state: "ready" \| "unavailable", detail}` | `LivePane.tsx:37`; also stored for the `live_status` catch-up |
+| `live:status` | emits (`live.rs` `set_status`) | `{meeting_id, state: "ready" \| "unavailable" \| "paused" \| "off", detail}` | `LivePane.tsx`; also stored for the `live_status` catch-up |
+| `live:gap` | emits (`live.rs` `run`) when captions come back after being paused or off | `{meeting_id, start_ms, end_ms}`: the stretch with no captions | `LivePane.tsx` ("No captions from … to …") |
 | `live:segment` | emits (`live.rs:307-315`) | `{meeting_id, channel: "you" \| "them", text, start_ms}` (`start_ms` is on that channel's own timeline) | `LivePane.tsx:31` (sorted by `start_ms`, keeps the last 200) |
 | `model:progress` | emits (`live.rs:102-107`) while the live engine or model downloads | `models::ModelProgress` | `App.tsx:450` |
 | `recording:audio_lost` | emits (`record_capture_health` → `audio_lost_payload`, during `stop_recording`) when a channel lost ≥ `fly_audio::LOST_AUDIO_WARN_MS` (50 ms) — the same per-side rule as the live chip, so a side under it reads 0 | `{meeting_id, note_id, mic_lost_ms, system_lost_ms}` | `AppNotices.tsx` `useAudioLost` → "Part of the last recording is missing" notice ([ui-notices](ui-notices.md)) |
@@ -71,7 +73,7 @@ Stop also calls `jobs_notify.notify_one()` in-process.
 | Key (or prefix) | Read / write | Webview-settable? (`is_webview_setting_key`) | Meaning |
 |---|---|---|---|
 | `capture.mic_device_id` | read (`recording.rs:167-171`); written by Settings via `set_app_setting` (`SettingsModal.tsx:1385`) | yes (`capture.`) | mic device name; empty = system default |
-| `live.enabled` | read (`live.rs:88-97`) | **no** (not under `consent.`/`capture.`/`ui.`) | `"false"` turns live captions off. Nothing in the repo writes it, so the opt-out can't be reached (inferred). |
+| `live.enabled` (`live::ENABLED_KEY`) | read by the caption loop at every look | **yes**, through `get_app_setting` / `set_app_setting`: this exact key, not the prefix | `"false"` turns live captions off, anything else (or absent) is on. Applies at once, also during a recording. Settings › Recording, "Live captions" (`LiveCaptionsRow.tsx`) |
 | `consent.recording_notice_accepted` | not read by the backend; the frontend gates the macOS probe on it (`App.tsx:282`) | yes | first-run recording notice accepted |
 
 ### Database
@@ -137,7 +139,7 @@ None.
 | Kind | File | Tests | Covers |
 |---|---|---|---|
 | unit | `src-tauri/src/recording.rs` | 1 | `seed_attendees`: skips self and declined, email fallback |
-| unit | `src-tauri/src/live.rs` | 1 | `take_chunk`: 8 s minimum, consumed offset |
+| unit | `src-tauri/src/live.rs`, `caption_guard.rs` | 8 | `take_chunk`, skipping what was missed, the setting, the status words; when captions pause and return |
 | integration (CI) | `src-tauri/tests/scheduling.rs`, `scheduling_e2e.rs` | — | fake sessions return `CaptureOutput` with a default `health` |
 | manual (local, ignored) | `src-tauri/tests/contention_bench.rs` (`contention_bench`, helpers `analyze_kept_recording`, `tone_player_child`) | 1 | A real 10-min recording of a marker tone played through system audio while a re-embed (`embed_raw`, batches of 16; it steps aside while the recording runs, like the app's embedding worker, or runs throughout with `FOTW_BENCH_LOAD=embed_unpaced,…`), a pipeline run already in flight (`pipeline::run_with` on a ~4 min meeting, restarted back to back, CPU), an Ask every 30 s (`build_ask_system` + Ollama `llama3.1`), ~50 MB/s of disk writes and live captions (`LiveCaptioner`) run. Reports gaps > 10 ms in the system channel (`fly_audio::testtone::analyze`), mic sample-count drift, Ask p50/p95, caption lag, CPU, and the capture's own report, as JSON outside the repo (`~/fotw-bench/results/`). `FOTW_BENCH_INDUCE_GAP_AT_SECS` freezes the process to prove a loss is reported. Targets: 0 gaps, \|drift\| < 0.1%. Never in CI: plays sound, needs Ollama, downloads models into its own scratch data dir. **Results (PR #116, i7-12700H):** drift is met in every run (−9.7% before → ±0.007%). 0 gaps is met without the bench's own load (other sessions' builds still at ~98% CPU) but **not under it**: with the CPU saturated, the Windows audio engine/driver drops audio upstream (the app's buffer peaked under 0.5 s and never overflowed; ~99% of loss events had no near-full buffer). That audio is filled with silence and reported; preventing it needs the background work to back off during a recording. With the re-embed stepping aside while recording (#112), the same load gave 29 gaps and 2.0 s mic / 1.5 s system lost, down from 304 gaps and 25.4 s / 8.8 s, on a machine still at 97% CPU from other work. |
 | integration (CI) | `src-tauri/tests/scheduling.rs` (`queue_defers_while_recording_then_attempts_after`) | 1 | the queue waits while a (fake) capture is active |
@@ -152,7 +154,7 @@ None.
 - **Spec §2 item 7 has no CI test at any seam.** The seed test doesn't touch the flag. The storage test checks "unconfirmed" only with an empty list (`meetings.rs:476-478`). `speaker_hint` has no test, and the only confirmed→`num_speakers` check is `#[ignore]`d.
 - **Stop failure orphans the audio (inferred).** If `session.stop()` fails (mixdown or finalize error, dead audio thread), the command returns before the manifest is written (`recording.rs:236-239`). A crash mid-recording is the same. Self-heal only scans folders that have a manifest (`recovery.rs:172-176`), so the WAVs stay in the folder with nothing pointing at them.
 - **Live captions under load.** The contention bench measures caption lag (`take_chunk` now reads only the new samples). There is still no catch-up when transcription runs slower than real time, and partials skip `guard_loops` while feeding the previous text back as the prompt, a known Whisper loop amplifier.
-- **A pipeline already running keeps running during a recording.** The scheduler only refuses to *start* a job while recording (`scheduler.rs` `tick`); an in-flight transcription competes with the capture (the embedding worker steps aside while recording, see [app-search](app-search.md)). The capture now survives that (contention bench), but the load still slows captions and Ask.
+- **Work already running makes way for a recording** at its next safe point: see "Recording first" in [app-pipeline](app-pipeline.md). Sidecars in flight finish at idle priority; only captions and cloud work carry on.
 - **Spec §2 item 6 ordering** (no probe before consent) and `calendarMatch.ts` (`pickInProgressEvent`, `seedFromEvent`) have no vitest.
 
 ## Changing it safely

@@ -54,6 +54,8 @@
 //!   for `FOTW_BENCH_INDUCE_GAP_MS` (default 1000) at that point of the
 //!   recording — the tone keeps playing from a separate player process, so
 //!   the capture really loses audio and must report it
+//! - `FOTW_BENCH_CAPTIONS` `off` records without live captions (default on):
+//!   what captions cost the recording is the difference
 //! - `FOTW_BENCH_KEEP_AUDIO` keep the recording under `<data>/rec/`
 //!
 //! Disk hygiene (the disk is shared with builds): the disk load writes one
@@ -788,13 +790,14 @@ fn contention_bench() {
         })
         .expect("capture start");
 
+    let captions = env_or("FOTW_BENCH_CAPTIONS", "on") != "off";
     let live_task = {
         let shared = shared.clone();
         let engine = fly_app_lib::live::live_engine(whisper_exe.clone(), live_model.clone());
         let mut captioner = LiveCaptioner::new(&rec_dir, bench_root.join("live-tmp"));
         rt.spawn(async move {
             let never = AtomicBool::new(false);
-            while !shared.stop.load(Ordering::Relaxed) {
+            while captions && !shared.stop.load(Ordering::Relaxed) {
                 tokio::time::sleep(LIVE_TICK).await;
                 let t0 = Instant::now();
                 let outcomes = captioner.tick(&engine, &never).await;
@@ -988,6 +991,7 @@ fn contention_bench() {
             "overruns": shared.ask_overruns.load(Ordering::Relaxed),
         },
         "captions": {
+            "on": captions,
             "lag": stats(shared.caption_lag_ms.lock().unwrap().clone()),
             "failures": shared.caption_failures.load(Ordering::Relaxed),
             "ticks": shared.caption_ticks.load(Ordering::Relaxed),
