@@ -258,6 +258,12 @@ mod windows {
         };
         sample.cleanup();
 
+        // A recording started meanwhile: the runs stepped aside for it, so
+        // their times say nothing. No verdict; the next transcription tests.
+        if crate::scheduler::recording_active(state) {
+            return None;
+        }
+
         let gpu_wins = gpu_secs < cpu_secs;
         let verdict = GpuBench {
             verdict: if gpu_wins { "gpu" } else { "cpu" }.into(),

@@ -13,8 +13,11 @@
 //!   batches back to back throughout, as builds before that rule did;
 //! - `asr`: a queued transcription: the real `pipeline::run_with`
 //!   (whisper.cpp + VAD + sherpa diarization, CPU) over a ~4 min meeting,
-//!   restarted whenever it finishes (so diarization runs during the
-//!   recording too, and a cancel at the end lands within one meeting);
+//!   restarted whenever it finishes. It follows "recording first": it stops
+//!   at a safe point when the recording starts and resumes afterwards.
+//!   `asr_unpaced` instead runs throughout, as builds before that rule did
+//!   (so diarization runs during the recording too, and a cancel at the end
+//!   lands within one meeting);
 //! - `ask`: an Ask every 30 s through the shipped prompt
 //!   (`llm_commands::build_ask_system`) and the Ollama provider;
 //! - `disk`: ~50 MB/s of file writes with periodic fsync on the same volume;
@@ -37,7 +40,7 @@
 //! Environment:
 //! - `FOTW_BENCH_SECS`   recording length, default 600
 //! - `FOTW_BENCH_LOAD`   comma list of embed,asr,ask,disk (default all; `none`),
-//!   or `embed_unpaced` in place of `embed`
+//!   or `embed_unpaced` / `asr_unpaced` in place of `embed` / `asr`
 //! - `FOTW_BENCH_DATA`   scratch data dir, default `~/fotw-bench` (keep it
 //!   short: sherpa breaks on long Windows paths)
 //! - `FOTW_BENCH_OUT`    results JSON path, default
@@ -129,6 +132,28 @@ fn git_sha() -> Option<String> {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Stands in for the app's recording: the bench captures through fly-audio
+/// directly, the pipeline only asks whether `AppState::recording` is set.
+struct StubSession;
+
+impl fly_audio::CaptureSession for StubSession {
+    fn pause(&mut self) -> fly_audio::Result<()> {
+        Ok(())
+    }
+    fn resume(&mut self) -> fly_audio::Result<()> {
+        Ok(())
+    }
+    fn stop(self: Box<Self>) -> fly_audio::Result<fly_audio::CaptureOutput> {
+        Err(fly_audio::AudioError::Backend("a stub".into()))
+    }
+    fn state(&self) -> fly_audio::CaptureState {
+        fly_audio::CaptureState::Recording
+    }
+    fn elapsed_ms(&self) -> u64 {
+        0
+    }
 }
 
 /// A ~4 min two-voice meeting for the ASR load: the committed TTS fixture
@@ -347,6 +372,9 @@ struct Shared {
     embed_abandoned: AtomicU64,
     embed_errors: AtomicU64,
     asr_runs: AtomicU64,
+    asr_pauses: AtomicU64,
+    /// From the recording's start to the run having stopped for it.
+    asr_stop_ms: AtomicU64,
     asr_errors: Mutex<Vec<String>>,
     ask_ms: Mutex<Vec<f64>>,
     ask_errors: Mutex<Vec<String>>,
@@ -466,7 +494,9 @@ fn contention_bench() {
     });
     let (long_wav, long_ms) = long_meeting_wav(&bench_root);
     let mut setup_errors: Vec<String> = Vec::new();
-    if want("asr") {
+    let asr_unpaced = want("asr_unpaced");
+    let asr_load = want("asr") || asr_unpaced;
+    if asr_load {
         // one short run downloads sherpa + the diarization models up front
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/meeting-fixture.wav");
         let id = queue_meeting(&state, &fixture, 27_540, false);
@@ -561,7 +591,9 @@ fn contention_bench() {
         }));
     }
     let asr_meeting: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    if want("asr") {
+    let recording_since: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    if asr_load {
+        let recording_since = recording_since.clone();
         let shared = shared.clone();
         let state = state.clone();
         let current = asr_meeting.clone();
@@ -573,7 +605,23 @@ fn contention_bench() {
             while !shared.stop.load(Ordering::Relaxed) {
                 let id = queue_meeting(&state, &wav, long_ms, true);
                 *current.lock().unwrap() = Some(id.clone());
-                let res = fly_app_lib::pipeline::run_with(&state, &on_stage, &on_model, &id).await;
+                let res = loop {
+                    let res =
+                        fly_app_lib::pipeline::run_with(&state, &on_stage, &on_model, &id).await;
+                    if !matches!(&res, Err(e) if e == fly_app_lib::pipeline::PAUSED_MARKER) {
+                        break res;
+                    }
+                    // what the scheduler does: wait for the recording to end
+                    if let Some(since) = *recording_since.lock().unwrap() {
+                        let ms = since.elapsed().as_millis() as u64;
+                        shared.asr_stop_ms.fetch_max(ms, Ordering::Relaxed);
+                    }
+                    shared.asr_pauses.fetch_add(1, Ordering::Relaxed);
+                    state.pipeline_stage.lock().unwrap().remove(&id);
+                    while state.recording.lock().unwrap().is_some() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                };
                 match res {
                     Ok(_) => {
                         shared.asr_runs.fetch_add(1, Ordering::Relaxed);
@@ -721,6 +769,16 @@ fn contention_bench() {
         .join(started_utc.format("%Y%m%dT%H%M%SZ").to_string());
     shared.recording.store(true, Ordering::Relaxed);
     let rec_started = Instant::now();
+    *recording_since.lock().unwrap() = Some(rec_started);
+    if !asr_unpaced {
+        // what the app's own recording is to the pipeline
+        *state.recording.lock().unwrap() = Some(fly_app_lib::recording::ActiveRecording {
+            session: Box::new(StubSession),
+            meeting_id: "bench".into(),
+            note_id: "bench".into(),
+            live_stop: None,
+        });
+    }
     let session = capture
         .start(CaptureConfig {
             mic_device_id: None,
@@ -809,6 +867,7 @@ fn contention_bench() {
     if let Some(id) = asr_meeting.lock().unwrap().clone() {
         state.cancel_requests.lock().unwrap().insert(id);
     }
+    *state.recording.lock().unwrap() = None;
     // Sidecars aren't killed when their future is dropped, so let every load
     // finish its current unit (the pipeline honours the cancel between
     // batches; a ~4 min meeting bounds that) — never leave a whisper running
@@ -940,6 +999,9 @@ fn contention_bench() {
             "embed_batches_while_recording": shared.embed_batches_recording.load(Ordering::Relaxed),
             "embed_batches_abandoned": shared.embed_abandoned.load(Ordering::Relaxed),
             "embed_errors": shared.embed_errors.load(Ordering::Relaxed),
+            "asr_mode": if asr_unpaced { "unpaced" } else { "recording_first" },
+            "asr_pauses": shared.asr_pauses.load(Ordering::Relaxed),
+            "asr_stopped_after_ms": shared.asr_stop_ms.load(Ordering::Relaxed),
             "asr_runs_completed": shared.asr_runs.load(Ordering::Relaxed),
             "asr_errors": shared.asr_errors.lock().unwrap().clone(),
             "disk_mb_written": shared.disk_mb.load(Ordering::Relaxed),

@@ -49,7 +49,10 @@ const flush = async () => {
   for (let i = 0; i < 3; i++) await act(async () => {});
 };
 
-function render(onTranscribe: () => void) {
+function render(
+  onTranscribe: () => void,
+  run: { stage: string; detail: string | null } = { stage: "", detail: null },
+) {
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -60,8 +63,8 @@ function render(onTranscribe: () => void) {
           meeting={meeting}
           transcript={transcript}
           cleaned={null}
-          stage={null}
-          stageDetail={null}
+          stage={run.stage || null}
+          stageDetail={run.detail}
           modelProgress={null}
           pipelineError={null}
           engine={{ installed: true, managed: true }}
@@ -81,6 +84,23 @@ function render(onTranscribe: () => void) {
 
 const rerun = () =>
   [...host!.querySelectorAll("button")].find((b) => b.textContent === "Re-run transcription")!;
+
+describe("TranscriptPanel › stage line", () => {
+  it("a waiting run says only what it is waiting for", () => {
+    render(() => {}, { stage: "waiting", detail: "Waiting for the recording to finish" });
+    expect(host!.textContent?.trim()).toBe("Waiting for the recording to finish");
+  });
+
+  it("without a reason it falls back to the general line", () => {
+    render(() => {}, { stage: "waiting", detail: null });
+    expect(host!.textContent).toContain("Waiting to transcribe (recording comes first)");
+  });
+
+  it("other stages keep label and detail", () => {
+    render(() => {}, { stage: "transcribing", detail: "GPU 42%" });
+    expect(host!.textContent).toContain("Transcribing— GPU 42%");
+  });
+});
 
 describe("TranscriptPanel › Re-run transcription", () => {
   it("asks first, and Cancel leaves the transcript alone", async () => {

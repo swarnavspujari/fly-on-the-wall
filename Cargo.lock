@@ -1538,6 +1538,8 @@ dependencies = [
  "ort",
  "rustfft",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1636,7 +1638,11 @@ dependencies = [
 name = "fly-sidecar"
 version = "2.5.2"
 dependencies = [
+ "libc",
  "tempfile",
+ "tokio",
+ "tracing",
+ "windows",
 ]
 
 [[package]]

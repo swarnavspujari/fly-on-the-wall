@@ -438,8 +438,9 @@ export default function TranscriptPanel({
           className="h-2 w-2 shrink-0 rounded-full"
           style={{ background: "var(--primary)", animation: "fly-pulse-dot 1.2s ease infinite" }}
         />
-        <span>{STAGE_LABELS[stage] ?? stage}</span>
-        {stageDetail && (
+        {/* a waiting run's detail is the reason, and the whole line */}
+        <span>{(stage === "waiting" && stageDetail) || (STAGE_LABELS[stage] ?? stage)}</span>
+        {stageDetail && stage !== "waiting" && (
           <span className="font-normal" style={{ color: "var(--text-3)" }}>
             — {stageDetail}
           </span>

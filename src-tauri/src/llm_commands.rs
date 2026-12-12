@@ -670,6 +670,23 @@ pub fn is_loopback_url(url: &str) -> bool {
         })
 }
 
+/// Whether the saved provider's model runs on this computer, and so competes
+/// with a recording or a transcription for it: Ollama, or any provider pointed
+/// at a server on this machine. What a pass costs here, not a privacy rule
+/// (that is [`check_cloud_policy`]).
+pub fn model_runs_here(state: &AppState) -> bool {
+    let storage = state.storage.lock().unwrap();
+    let get = |k: &str| storage.get_setting(k).ok().flatten();
+    let provider = get("llm.provider")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "ollama".to_string());
+    match get(&format!("llm.{provider}.base_url")).filter(|v| !v.is_empty()) {
+        // Anthropic ignores a stored base URL: its host is fixed
+        Some(url) => provider != "anthropic" && is_loopback_url(&url),
+        None => provider == "ollama",
+    }
+}
+
 /// Cloud-processing policy, pure so it's testable without an app.
 ///
 /// `is_local` = a local *kind* of provider (Ollama), which needs no consent.
@@ -709,6 +726,21 @@ pub fn build_provider(
     scope: DataScope<'_>,
 ) -> Result<Box<dyn LLMProvider>, String> {
     build_provider_with_reach(state, scope).map(|b| b.provider)
+}
+
+/// Inside the AI worker's pass for this meeting, keep the model's answers so a
+/// pass that is put back doesn't ask again. A run the user asked for directly
+/// always asks afresh.
+pub(crate) fn remember_in_pass(
+    state: &AppState,
+    meeting_id: &str,
+    provider: Box<dyn LLMProvider>,
+) -> Box<dyn LLMProvider> {
+    if state.ai_queue.is_running(meeting_id) {
+        state.ai_queue.answers.remembering(provider)
+    } else {
+        provider
+    }
 }
 
 /// A provider and where it runs.
@@ -1045,6 +1077,7 @@ pub async fn run_polish(state: &AppState, meeting_id: &str) -> Result<PolishResu
     let _model = state.foreground_ai();
     ensure_provider_ready(state).await?;
     let provider = build_provider(state, DataScope::Meeting(meeting_id))?;
+    let provider = remember_in_pass(state, meeting_id, provider);
     let raw = {
         let storage = state.storage.lock().unwrap();
         storage

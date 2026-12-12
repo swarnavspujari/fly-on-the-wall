@@ -96,6 +96,20 @@ impl Storage {
         self.set_job(meeting_id, JOB_QUEUED, Some(attempts), Some(error))
     }
 
+    /// The run stopped at a safe point to make way for a recording: back to
+    /// the FRONT of the queue (it is further along than anything else), with
+    /// no attempt counted and no error.
+    pub fn pause_transcription(&self, meeting_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE transcription_jobs
+             SET status = 'queued', last_error = NULL,
+                 updated_at = '0001-01-01T00:00:00+00:00'
+             WHERE meeting_id = ?1",
+            [meeting_id],
+        )?;
+        Ok(())
+    }
+
     /// Out of retries: keep the job (and its error) visible, stop trying.
     pub fn mark_transcription_failed(
         &self,
@@ -197,6 +211,23 @@ mod tests {
         let m1 = s.transcription_job("m1").unwrap().unwrap();
         assert_eq!(m1.attempts, 1);
         assert_eq!(m1.last_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn a_paused_job_goes_first_and_is_not_charged_an_attempt() {
+        let (_dir, s) = test_storage();
+        s.enqueue_transcription("m0").unwrap();
+        s.requeue_transcription("m0", 1, "boom").unwrap();
+        s.enqueue_transcription("m1").unwrap();
+        s.enqueue_transcription("m2").unwrap();
+        s.mark_transcription_running("m2").unwrap();
+        s.pause_transcription("m2").unwrap();
+        assert_eq!(s.queued_transcription_ids().unwrap(), ["m2", "m0", "m1"]);
+        let job = s.transcription_job("m2").unwrap().unwrap();
+        assert_eq!((job.status.as_str(), job.attempts), ("queued", 0));
+        assert_eq!(job.last_error, None);
+        // still the same pending job: asking again changes nothing
+        assert!(!s.enqueue_transcription("m2").unwrap());
     }
 
     #[test]

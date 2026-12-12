@@ -5,6 +5,7 @@
 //! light enough for phones, so "who said what" never depends on the network
 //! (spec §6.3). The word↔speaker aligner itself lives in fly-core.
 
+pub mod checkpoint;
 pub mod embed;
 pub mod fbank;
 pub mod refine;
@@ -24,6 +25,11 @@ pub enum DiarizeError {
     BadAudio(String),
     #[error("diarization engine failed: {0}")]
     Engine(String),
+    /// Stopped at a safe point because background work must step aside (a
+    /// recording is running). What was finished is on disk; see
+    /// [`sherpa::SherpaDiarizeEngine::resume`].
+    #[error("diarization paused")]
+    Paused,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

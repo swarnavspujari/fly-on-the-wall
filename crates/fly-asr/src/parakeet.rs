@@ -191,8 +191,7 @@ impl ParakeetEngine {
             cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
 
-        let output = cmd
-            .output()
+        let output = fly_sidecar::output(&mut cmd)
             .await
             .map_err(|e| AsrError::Engine(format!("failed to launch parakeet-cli: {e}")));
         let _ = std::fs::remove_file(&wav_path);
