@@ -61,7 +61,7 @@ impl Sampler {
         let handle = std::thread::spawn(move || {
             use sysinfo::{ProcessesToUpdate, System};
             let me = sysinfo::get_current_pid().ok();
-            let mut sys = System::new();
+            let mut sys = System::new().expect("sysinfo");
             let mut stats = ResourceStats::default();
             let mut cpu_sum = 0.0f64;
             // pid → (family, accumulated CPU ms at its latest sample)

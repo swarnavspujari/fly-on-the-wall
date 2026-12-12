@@ -6,9 +6,12 @@
 //!
 //! The checkpoint lives next to the input wav and is keyed by the decode
 //! plan (engine, model, language, speech-span layout): anything that would
-//! change the output — a different model, edited audio — changes the key and
-//! the stale checkpoint is discarded wholesale. The file is derived data;
-//! losing or corrupting it only costs a re-decode.
+//! change the output — a different model, edited audio — changes the key, and
+//! batches of another key are never used. They are kept, though (the last
+//! few plans): a run that failed over from the cloud to a local engine and is
+//! then interrupted starts at the cloud again, and that must not cost the
+//! local batches. The file is derived data; losing or corrupting it only
+//! costs a re-decode.
 
 use std::path::{Path, PathBuf};
 
@@ -34,13 +37,26 @@ pub struct BatchResult {
 struct CheckpointData {
     key: String,
     batches: Vec<BatchResult>,
+    /// Other plans' batches, the most recently used first. Absent in files
+    /// from before it existed; those builds ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    others: Vec<PlanData>,
 }
+
+#[derive(Serialize, Deserialize)]
+struct PlanData {
+    key: String,
+    batches: Vec<BatchResult>,
+}
+
+/// Other plans kept: an engine chain has at most four (cloud, two Parakeet
+/// builds, Whisper).
+const MAX_OTHER_PLANS: usize = 3;
 
 /// The sidecar checkpoint file for one wav being transcribed.
 pub struct CheckpointFile {
     path: PathBuf,
-    key: String,
-    batches: Vec<BatchResult>,
+    data: CheckpointData,
 }
 
 /// Where the checkpoint for `wav` lives (`track.16k.wav` →
@@ -82,33 +98,46 @@ pub fn plan_key(
 
 impl CheckpointFile {
     /// Open the checkpoint at `path` for the given plan key. Batches from a
-    /// previous run survive only when the stored key matches; a missing,
-    /// corrupt, or differently-keyed file starts empty.
+    /// previous run are resumed only when their key matches; a missing or
+    /// corrupt file, or one without this plan, starts empty.
     pub fn open(path: PathBuf, key: String) -> Self {
-        let batches = std::fs::read_to_string(&path)
+        let mut plans: Vec<PlanData> = std::fs::read_to_string(&path)
             .ok()
             .and_then(|json| serde_json::from_str::<CheckpointData>(&json).ok())
-            .filter(|data| data.key == key)
-            .map(|data| data.batches)
+            .map(|d| {
+                let last = PlanData {
+                    key: d.key,
+                    batches: d.batches,
+                };
+                std::iter::once(last).chain(d.others).collect()
+            })
             .unwrap_or_default();
-        Self { path, key, batches }
+        let batches = plans
+            .iter()
+            .position(|p| p.key == key)
+            .map(|at| plans.remove(at).batches)
+            .unwrap_or_default();
+        plans.truncate(MAX_OTHER_PLANS);
+        Self {
+            path,
+            data: CheckpointData {
+                key,
+                batches,
+                others: plans,
+            },
+        }
     }
 
     /// Batches completed by previous runs of the same plan, in decode order.
     pub fn resumed(&self) -> Vec<BatchResult> {
-        self.batches.clone()
+        self.data.batches.clone()
     }
 
     /// Record one newly completed batch. Persisting is best-effort: a failed
     /// write only costs resumability, never the transcription.
     pub fn push(&mut self, batch: BatchResult) {
-        self.batches.push(batch);
-        let data = CheckpointData {
-            key: self.key.clone(),
-            batches: std::mem::take(&mut self.batches),
-        };
-        let json = serde_json::to_string(&data).expect("checkpoint serializes");
-        self.batches = data.batches;
+        self.data.batches.push(batch);
+        let json = serde_json::to_string(&self.data).expect("checkpoint serializes");
         // tmp + rename so a crash mid-write leaves the previous checkpoint
         // intact (a torn file would fail to parse and lose the whole resume)
         let tmp = self.path.with_extension("asrpart.json.tmp");
@@ -169,6 +198,49 @@ mod tests {
         ] {
             assert_ne!(base, other);
         }
+    }
+
+    /// A cloud run that failed over to the local engine and was interrupted
+    /// starts at the cloud again: that must not cost the local batches.
+    #[test]
+    fn plans_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.asrpart.json");
+        let batch = |text: &str| BatchResult {
+            language: None,
+            words: vec![word(text, 0)],
+            engine: None,
+        };
+        let open = |key: &str| CheckpointFile::open(path.clone(), key.into());
+        open("groq").push(batch("cloud"));
+        let mut local = open("whisper");
+        local.push(batch("local 1"));
+        local.push(batch("local 2"));
+        // the cloud works for one more batch, then fails again
+        let mut cloud = open("groq");
+        assert_eq!(cloud.resumed().len(), 1);
+        cloud.push(batch("cloud 2"));
+        assert_eq!(open("whisper").resumed().len(), 2);
+        assert_eq!(open("groq").resumed().len(), 2);
+        // bounded: the plan unused for longest goes
+        for key in ["a", "b", "c"] {
+            open(key).push(batch(key));
+        }
+        assert!(open("whisper").resumed().is_empty());
+        assert_eq!(open("groq").resumed().len(), 2);
+    }
+
+    /// A checkpoint written before a file could hold several plans.
+    #[test]
+    fn a_single_plan_file_still_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.asrpart.json");
+        std::fs::write(
+            &path,
+            r#"{"key":"k","batches":[{"language":"en","words":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(CheckpointFile::open(path, "k".into()).resumed().len(), 1);
     }
 
     #[test]

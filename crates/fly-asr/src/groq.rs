@@ -40,7 +40,14 @@ pub struct GroqEngine {
     /// a benchmark-validated GPU must never idle under a full cloud budget
     /// (the incident: 100+ minutes of pacer sleep with a 24 s/batch GPU
     /// below it in the chain). `None` keeps the pure-wait behavior.
+    /// It steps aside for a recording like any local work
+    /// (`fly_sidecar::step_aside`): until that ends, the chunk waits for its
+    /// quota.
     pub local_spillover: Option<Box<dyn TranscriptionEngine>>,
+    /// Only hand back what an earlier run finished, and fail at the first
+    /// batch that isn't: the cloud gave up on this recording already, and the
+    /// local engine below it is part-way through.
+    pub finished_only: bool,
 }
 
 impl GroqEngine {
@@ -51,6 +58,7 @@ impl GroqEngine {
             base_url: "https://api.groq.com/openai/v1".to_string(),
             resume: false,
             local_spillover: None,
+            finished_only: false,
         }
     }
 }
@@ -147,6 +155,11 @@ impl TranscriptionEngine for GroqEngine {
             // so far is already checkpointed
             if cancel() {
                 return Err(AsrError::Cancelled);
+            }
+            if self.finished_only {
+                return Err(AsrError::Engine(
+                    "the cloud gave up earlier in this transcription".into(),
+                ));
             }
             let batch_speech_ms: u64 = batch.iter().map(|s| s.end_ms - s.start_ms).sum();
             let ctx = ChunkCtx {
@@ -260,6 +273,11 @@ struct ChunkCtx<'a> {
     total_ms: u64,
 }
 
+/// Whether local work must make way right now (a recording is running).
+fn stepping_aside() -> bool {
+    fly_sidecar::step_aside().is_some_and(|f| f.is_set())
+}
+
 /// Sleep `ms`, polling `cancel` about once a second: a deleted note must
 /// never wait out a (possibly near-hour) quota window or retry backoff.
 async fn sleep_cancellable(ms: u64, cancel: crate::CancelFn<'_>) -> Result<()> {
@@ -315,35 +333,51 @@ impl GroqEngine {
             return Err(AsrError::Cancelled);
         }
         let now_ms = || job_started.elapsed().as_millis() as u64;
-        let pace = pacer.wait_ms(now_ms(), audio_ms);
-        if pace > 0 {
-            if crate::retry::spill_to_local(pace, self.local_spillover.is_some()) {
+        let mut remaining = pacer.wait_ms(now_ms(), audio_ms);
+        let mut local = self.local_spillover.as_deref();
+        let mut told = false;
+        // A second at a time: the local engine may become free meanwhile (a
+        // recording ends), and then nothing is left to wait for.
+        while remaining > 0 {
+            let free = local.filter(|_| !stepping_aside());
+            if let Some(engine) = free.filter(|_| crate::retry::spill_to_local(remaining, true)) {
                 tracing::info!(
-                    wait_secs = pace / 1000,
+                    wait_secs = remaining / 1000,
                     "cloud quota is full — decoding this chunk locally instead of waiting"
                 );
-                match self.decode_chunk_locally(&bytes, opts).await {
-                    Ok(raw) => {
-                        return Ok((raw, self.local_spillover.as_ref().unwrap().id()));
-                    }
-                    Err(AsrError::Cancelled) => return Err(AsrError::Cancelled),
+                match self.decode_chunk_locally(&bytes, opts, ctx.cancel).await {
+                    Ok(raw) => return Ok((raw, engine.id())),
+                    Err(AsrError::Cancelled) if (ctx.cancel)() => return Err(AsrError::Cancelled),
+                    // stopped for a recording: again when that is over
+                    Err(AsrError::Cancelled) => {}
                     // spillover is an optimization — its failure falls back
                     // to the plain quota wait, never sinks the chunk
                     Err(e) => {
                         tracing::warn!(error = %e, "local spillover failed — waiting for the cloud window instead");
+                        local = None;
                     }
                 }
+                // decoding took time too
+                remaining = pacer.wait_ms(now_ms(), audio_ms);
+                continue;
             }
-            tracing::info!(
-                wait_secs = pace / 1000,
-                "pacing cloud upload to stay inside the free-tier audio quota"
-            );
-            (ctx.on_progress)(crate::TranscribeProgress {
-                done_ms: ctx.done_ms,
-                total_ms: ctx.total_ms,
-                quota_wait_ms: Some(pace),
-            });
-            sleep_cancellable(pace, ctx.cancel).await?;
+            if !told {
+                told = true;
+                tracing::info!(
+                    wait_secs = remaining / 1000,
+                    "pacing cloud upload to stay inside the free-tier audio quota"
+                );
+                (ctx.on_progress)(crate::TranscribeProgress {
+                    done_ms: ctx.done_ms,
+                    total_ms: ctx.total_ms,
+                    quota_wait_ms: Some(remaining),
+                });
+            }
+            let step = remaining.min(1_000);
+            sleep_cancellable(step, ctx.cancel).await?;
+            remaining -= step;
+        }
+        if told {
             // wait over — swap the waiting status back to plain progress
             (ctx.on_progress)(crate::TranscribeProgress {
                 done_ms: ctx.done_ms,
@@ -385,11 +419,13 @@ impl GroqEngine {
     /// transcribes it, and its words come back UNCHANGED — still on the
     /// chunk's own timeline, exactly like a cloud response, so the caller's
     /// existing timeline mapping applies to both paths. The temp file never
-    /// outlives the call.
+    /// outlives the call. Stops between batches (`Cancelled`) on `cancel` and
+    /// when a recording starts: a chunk can be 13 minutes of speech.
     async fn decode_chunk_locally(
         &self,
         bytes: &[u8],
         opts: &TranscribeOptions,
+        cancel: crate::CancelFn<'_>,
     ) -> Result<RawTranscript> {
         let local = self
             .local_spillover
@@ -398,7 +434,10 @@ impl GroqEngine {
         let tmp =
             std::env::temp_dir().join(format!("flyonthewall-spill-{}.wav", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, bytes)?;
-        let result = local.transcribe(&tmp, opts).await;
+        let stop = || cancel() || stepping_aside();
+        let result = local
+            .transcribe_with_progress(&tmp, opts, &|_| {}, &stop)
+            .await;
         let _ = std::fs::remove_file(&tmp);
         result
     }
@@ -867,7 +906,7 @@ mod tests {
         let samples: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
         let bytes = wav_bytes_mono_16(&samples, 16_000);
         let raw = engine
-            .decode_chunk_locally(&bytes, &TranscribeOptions::default())
+            .decode_chunk_locally(&bytes, &TranscribeOptions::default(), &|| false)
             .await
             .expect("spillover decode must succeed");
         assert_eq!(raw.words.len(), 1);
@@ -875,6 +914,101 @@ mod tests {
         assert_eq!(raw.words[0].start_ms, 250, "words stay chunk-relative");
         let path = seen.lock().unwrap().clone().expect("local engine ran");
         assert!(!path.exists(), "temp chunk wav must be cleaned up");
+    }
+
+    /// Answers every chunk, if asked.
+    struct Answers;
+    #[async_trait::async_trait]
+    impl TranscriptionEngine for Answers {
+        fn id(&self) -> &'static str {
+            "whisper.cpp"
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        async fn transcribe(&self, _: &Path, _: &TranscribeOptions) -> Result<RawTranscript> {
+            Ok(RawTranscript {
+                language: None,
+                words: vec![word("local", 0)],
+                segments: vec![],
+            })
+        }
+    }
+
+    /// The quota runs out during a recording: the chunk waits, because the
+    /// local engine has to make way. When the recording ends minutes later,
+    /// the local engine takes the chunk at once; the rest of an (up to
+    /// hour-long) quota wait must not hold up the queue.
+    #[tokio::test]
+    async fn a_quota_wait_ends_with_the_recording_that_caused_it() {
+        let engine = GroqEngine {
+            base_url: "http://127.0.0.1:9/unroutable".into(),
+            local_spillover: Some(Box::new(Answers)),
+            ..GroqEngine::new("test-key".into())
+        };
+        let started = std::time::Instant::now();
+        let mut pacer = QuotaPacer::default();
+        pacer.record(0, crate::retry::FREE_TIER_AUDIO_MS_PER_HOUR);
+        assert!(pacer.wait_ms(0, 60_000) > 30 * 60_000, "a long wait");
+        let waits = std::sync::Mutex::new(Vec::new());
+        let on_progress = |p: crate::TranscribeProgress| waits.lock().unwrap().push(p);
+        let ctx = ChunkCtx {
+            on_progress: &on_progress,
+            cancel: &|| false,
+            done_ms: 0,
+            total_ms: 60_000,
+        };
+        let opts = TranscribeOptions::default();
+        let bytes = wav_bytes_mono_16(&[0.1; 16_000], 16_000);
+
+        let recording = fly_sidecar::StepAside::default();
+        recording.set(true);
+        let chunk = engine.upload_chunk(
+            &mut pacer,
+            &started,
+            bytes,
+            60_000,
+            "speech-0.wav".into(),
+            &opts,
+            &ctx,
+        );
+        let chunk = fly_sidecar::with_step_aside(recording.clone(), chunk);
+        tokio::pin!(chunk);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut chunk).await;
+        assert!(early.is_err(), "nothing local runs during the recording");
+        assert!(waits.lock().unwrap()[0].quota_wait_ms.is_some());
+
+        recording.set(false);
+        let (raw, by) = tokio::time::timeout(std::time::Duration::from_secs(10), chunk)
+            .await
+            .expect("the rest of the wait is skipped")
+            .unwrap();
+        assert_eq!((raw.words[0].text.as_str(), by), ("local", "whisper.cpp"));
+    }
+
+    /// After the cloud gave up, a resumed run replays what it had finished and
+    /// goes straight on to the local engine, without asking the cloud again.
+    #[tokio::test]
+    async fn finished_only_never_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let rate = 16_000u32;
+        let mut samples = vec![0.0f32; rate as usize * 2];
+        samples.extend((0..rate * 5).map(|i| (i as f32 * 0.05).sin() * 0.4));
+        let wav = dir.path().join("track.16k.wav");
+        fly_audio::mix::write_wav_mono_16(&wav, &samples, rate).unwrap();
+        let engine = GroqEngine {
+            base_url: "http://127.0.0.1:9/unroutable".into(),
+            finished_only: true,
+            ..GroqEngine::new("test-key".into())
+        };
+        let started = std::time::Instant::now();
+        let err = engine
+            .transcribe(&wav, &TranscribeOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AsrError::Engine(_)), "{err:?}");
+        // (an unreachable host is retried for 40 s)
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
     }
 
     #[test]

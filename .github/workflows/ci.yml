@@ -17,7 +17,10 @@ on:
   pull_request:
   schedule:
     # Mondays 05:23 UTC, on main's unchanged tree: the dependency audit (new
-    # advisories land without any commit) and the sidecar release build.
+    # advisories land without any commit), the sidecar release build, and the
+    # Rust matrix (refreshes main's build cache before GitHub evicts it after
+    # 7 idle days, and shows a new stable-toolchain lint on Monday instead of
+    # on the next PR).
     - cron: "23 5 * * 1"
   workflow_dispatch: # runs every job
 
@@ -88,7 +91,7 @@ jobs:
           }
 
           case "$EVENT" in
-            schedule) emit false false true false true ;;
+            schedule) emit true false true false true ;;
             pull_request) range=(HEAD^1 HEAD) ;;
             push)
               # First push of a branch, or a force-push whose old tip is gone:
@@ -201,7 +204,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        include:
+          - os: ubuntu-22.04
+            skip: ""
+          # One platform-independent fly-evals scorer test takes 1-2 minutes;
+          # Linux runs it, the other two OSes skip it.
+          - os: windows-latest
+            skip: "--skip the_scorer_catches_a_naive_harness"
+          - os: macos-latest
+            skip: "--skip the_scorer_catches_a_naive_harness"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -249,7 +260,11 @@ jobs:
       # Runs even when clippy failed, so a lint error can't hide a test failure.
       - name: Tests
         if: ${{ !cancelled() && steps.stub.outcome == 'success' }}
-        run: cargo test --workspace --locked
+        env:
+          SKIP_ARGS: ${{ matrix.skip }}
+        run: |
+          read -ra skip <<<"$SKIP_ARGS"
+          cargo test --workspace --locked -- "${skip[@]}"
 
       # The live Ask test (src-tauri/tests/ask_live.rs) sits behind the
       # ask-live feature, so nothing above builds it: compile it here (one

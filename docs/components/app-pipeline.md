@@ -4,7 +4,7 @@
 > In flight: PR #92 (draft, v2.5): storage schema v3 changes what `save_transcript` writes (per-segment `transcript_segments`/`segments_fts`, `citation_locators` re-anchored on re-transcribe). `run_with` and `re_diarize_with` call it unchanged, but re-diarize's "segment ids never change" contract becomes load-bearing for citations. #86 (merged) added a dormant Parakeet engine to [fly-asr](fly-asr.md). The chain below leads with Parakeet tiers only when the internal `asr.engine` flag (or `FLYONTHEWALL_ASR_ENGINE`) says `parakeet` and the meeting is transcribed as English (`use_parakeet`, `parakeet_tiers`). Otherwise it is unchanged.
 
 ## Purpose
-Turns a meeting's recorded WAVs into a saved, diarized transcript, then queues the best-effort AI pass (transcript cleanup, then item extraction). Jobs live in a persistent queue (`transcription_jobs`). One worker drains it, one job at a time, and never starts a job while audio or screen capture is active. The AI pass is not part of that queue: a finished job only queues its pass (`ai_queue.rs`), and a second worker runs the passes one at a time, also never while a capture is active, so a slow or runaway model delays the next pass and never the next transcription. Also owns the transcript read/edit commands, attendee confirmation, "Re-analyze speakers" with one-level undo, the ASR settings, and cooperative cancel.
+Turns a meeting's recorded WAVs into a saved, diarized transcript, then queues the best-effort AI pass (transcript cleanup, then item extraction). Jobs live in a persistent queue (`transcription_jobs`). One worker drains it, one job at a time, and never starts a job while audio or screen capture is active. A run that is already going when a capture starts stops at its next safe point and resumes afterwards (see "Recording first" below). The AI pass is not part of that queue: a finished job only queues its pass (`ai_queue.rs`), and a second worker runs the passes one at a time, also never while a capture is active, so a slow or runaway model delays the next pass and never the next transcription. Also owns the transcript read/edit commands, attendee confirmation, "Re-analyze speakers" with one-level undo, the ASR settings, and cooperative cancel.
 
 ## Files it owns
 - `src-tauri/src/pipeline.rs`: `run_with` (full pipeline), `re_diarize_with`, the ASR fallback chain (`GuardedAsr`), local tier planning, speaker-count hint, progress detail strings.
@@ -23,7 +23,7 @@ Turns a meeting's recorded WAVs into a saved, diarized transcript, then queues t
 | `pipeline::cloud_asr_allowed(use_groq, tier, keep_local)` | `pipeline.rs:148-150` | internal |
 | `pipeline::{PipelineProgress, StageSink, ReDiarizeOutcome, TierKind, MIC_SPEAKER_KEY = "mic", ERR_NO_RECORDING_FILES, sidecar_threads}` | `pipeline.rs:26`, `pipeline.rs:100-111`, `pipeline.rs:139-144`, `pipeline.rs:718-722`, `pipeline.rs:906-910` | scheduler, import, tests |
 | `scheduler::enqueue(state, on_stage, meeting_id)` (idempotent) | `scheduler.rs:56-68` | `transcribe_meeting`, `import_transcribe` (`import_commands.rs:745`) |
-| `scheduler::tick` / `Tick::{Idle, RecordingActive, Completed, Cancelled, Retrying, GaveUp}` | `scheduler.rs:34-151` | `spawn` loop; tests |
+| `scheduler::tick` / `Tick::{Idle, RecordingActive, Completed, Cancelled, Paused, Retrying, GaveUp}` | `scheduler.rs:34-151` | `spawn` loop; tests |
 | `scheduler::spawn(app)` (starts the transcription worker and the AI worker) | `scheduler.rs` | `startup.rs:248` (app setup) |
 | `scheduler::cancel(state, on_stage, meeting_id) -> Result<bool>` | `scheduler.rs:306-344` | `delete_note` (`commands.rs:296`), `cancel_staged_transcription` (`import_commands.rs:369`) |
 | `scheduler::{finish_cancelled, emit_cancelled (crate), recover, stage_emitter, last_failure, retry_consent_skipped, recording_active (crate)}` | `scheduler.rs:237-470` | import, `llm_commands.rs:476` (`retry_consent_skipped`), `privacy.rs:259`, `privacy.rs:405` (`recording_active`) |
@@ -60,7 +60,7 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 
 | `stage` | `done` | Emitted by | Meaning / `detail` |
 |---|---|---|---|
-| `waiting` | false | `mark_waiting` on enqueue, startup recovery, or a retry (`scheduler.rs:472-490`) | detail `retrying (attempt N failed)` on a retry |
+| `waiting` | false | `mark_waiting` on enqueue, startup recovery, or a retry (`scheduler.rs:472-490`) | the detail, when there is one, is the whole line the UI shows: `Waiting for the recording to finish`, `Waiting for the transcript before it`, `Waiting to retry (attempt N failed)` |
 | `starting` | false | `pipeline.rs:165` | also takes the per-meeting guard |
 | `ensuring-models` | false | `pipeline.rs:240`, `:282-288`, `:299-307`, `:417-427` | downloads; detail carries the Keep-local, missing-Groq-key and fallback-model notices |
 | `benchmarking` | false | `pipeline.rs:1238-1241` (Windows, GPU on, no verdict yet) | one-time GPU vs CPU speed test ([app-models-gpu](app-models-gpu.md)) |
@@ -69,7 +69,7 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `diarizing` | false | `pipeline.rs:565`, `:643`, `:848` | |
 | `aligning` | false | `pipeline.rs:601`, `:646`, `:661`, `:770`, `:859` | |
 | `saving` | false | `pipeline.rs:688`, `:864` | |
-| `polishing` | false | `queue_ai_pass` when a pass is queued (event only), and `polish_after_transcribe` when cleanup starts (event and the `pipeline_stage` marker) | the UI fetches the fresh raw transcript here (`App.tsx:437-448`). Only the running cleanup holds the marker; a pass waiting its turn does not, so it never counts as busy (background yield, re-analyze, "delete everything") |
+| `polishing` | false | `queue_ai_pass` when a pass is queued (event only), and `polish_after_transcribe` when cleanup starts (event and the `pipeline_stage` marker) | the UI fetches the fresh raw transcript here (`App.tsx:437-448`). Only the running cleanup holds the marker; a pass waiting its turn does not, so it never counts as busy (background yield, re-analyze, "delete everything"). Also sent, with a detail, when a pass is put back for a recording or a transcription: the UI re-reads both transcript variants, since the cleanup may be done |
 | `done` / `error` | true | `emit_final` (`scheduler.rs:494-502`), `re_diarize_meeting` (`asr_commands.rs:124-130`) | `error` carries the message |
 | `cancelled` | true | `emit_cancelled` (`scheduler.rs:369-377`) | terminal, neither success nor error. The UI drops back to idle and re-reads the import queue (`App.tsx:384-399`). This string is load-bearing; don't rename it. |
 
@@ -93,22 +93,29 @@ The pipeline reads per-meeting/folder Keep local through `storage.get_meeting_pr
 ### Database
 | Table | Columns | Read / write |
 |---|---|---|
-| `transcription_jobs` | `meeting_id` PK, `status` (`queued`/`running`/`done`/`failed`), `attempts`, `last_error`, timestamps | R/W via `fly-storage/src/jobs.rs`: enqueue (idempotent; resets done/failed), next (FIFO by `updated_at`), running/done/failed/requeue, delete on cancel, `reset_running_transcriptions` on startup |
+| `transcription_jobs` | `meeting_id` PK, `status` (`queued`/`running`/`done`/`failed`), `attempts`, `last_error`, timestamps | R/W via `fly-storage/src/jobs.rs`: enqueue (idempotent; resets done/failed), next (FIFO by `updated_at`), running/done/failed/requeue, delete on cancel, `pause_transcription` (front of the queue, no attempt counted), `reset_running_transcriptions` on startup |
 | `meetings` | `recording_json`, `attendees_json`, `attendees_confirmed`, `keep_local`, `audio_deleted_at`, `note_id` | R (pipeline); W `attendees_json` + `attendees_confirmed = 1` (`update_meeting_attendees` → `fly-storage/src/meetings.rs:82`); purged by `finish_cancelled` for orphans |
 | `transcripts` | `json` (raw), `cleaned_json` (polished), `speaker_undo_json` | W raw on save; `cleaned_json` cleared after a re-transcribe (`pipeline.rs:694-698`); on re-diarize the cleaned keys are mirrored and the snapshot saved (`pipeline.rs:865-893`); relabel/edit/revert |
 | `transcripts_fts`, `embedding_chunks` | | written indirectly by `save_transcript`; `embed_notify` wakes the embedder after `Completed` (`scheduler.rs:171`) |
 | `notes` | | R in `finish_cancelled` (`scheduler.rs:350-356`) to detect an orphaned meeting |
 | `settings` | see above | R/W |
 
-In-memory state (`src-tauri/src/state.rs`): `pipeline_stage: HashMap<meeting_id, stage>` (the per-meeting guard and the late-joiner stage), `cancel_requests: HashSet`, `consent_skipped`, `ai_incomplete`, `cleanup_incomplete`, `jobs_notify`.
+In-memory state (`src-tauri/src/state.rs`): `pipeline_stage: HashMap<meeting_id, stage>` (the per-meeting guard and the late-joiner stage), `cancel_requests: HashSet`, `cloud_gave_up: HashSet` (a paused run that had already fallen back from the cloud), `consent_skipped`, `ai_incomplete`, `cleanup_incomplete`, `jobs_notify`.
 
 A cancel request stays until it's honoured: `run_with` doesn't clear it, so an automatic retry can't lose it, and `tick` ends a run that fails for any reason while a cancel is pending as `Cancelled` (job removed, no retry). Only `scheduler::enqueue` creating a new job drops a stale request.
+
+**Recording first.** `pipeline::beside_recording` runs the pipeline, re-diarize and import conversion as background work: every 500 ms it passes "is a capture active" to `fly_sidecar::StepAside`, which drops running sidecars to idle priority and back. The pipeline itself stops with `PAUSED_MARKER` before heavy local steps and, through `GuardedAsr::transcribe`, between the batches of a LOCAL engine; a cloud engine carries on. The diarization sidecar is let finish and its result saved. `scheduler::settle` turns the marker into `Tick::Paused`: the job goes to the front of the queue and the next run resumes from the checkpoints. It isn't a failure (no attempt counted) and isn't a cancel (a cancel that lands at the same moment wins).
+
+**Diarization beside transcription.** `transcribe_and_diarize` runs the two at the same time when the run starts on a GPU or cloud engine, one after the other when it starts on the CPU. If the engine then fails over to the CPU, they share the cores until diarization is done. A failure or a cancel on either side drops the other (and its sidecar). When a recording pauses the transcription, the diarization sidecar is let finish; the UI gets a `waiting` event while the run keeps its busy marker, and if the recording ends first, the transcription resumes at once.
+
+A job's row and its `waiting` marker change under one hold of the storage lock (`pause`, `tell_the_queue`, `mark_if_queued`, `cancel`). A marker with no job behind it would keep the meeting from being purged and "Delete all my data" from running until a restart. Lock order: `storage`, then `pipeline_stage` or `cancel_requests`.
 
 ### Files and directories written
 | Path | Written by | Lifetime |
 |---|---|---|
 | `<scratch_root>/<meeting_id>/{mic,system,track}.16k.wav` | `pipeline.rs:473-484`, `:516-517`, `:621` | deleted with their checkpoints after a successful save (`pipeline.rs:704-710`); kept on failure so the retry resumes |
 | `<scratch_root>/<meeting_id>/*.asrpart.json` | fly-asr checkpoints next to each 16k input | same as above |
+| `<scratch_root>/<meeting_id>/*.diarpart.json` | fly-diarize: the finished diarization sidecar pass, then the refined turns | same as above |
 | `<scratch_root>/<meeting_id>/rediarize.16k.wav` | `pipeline.rs:839-856` | deleted right after diarization |
 | `%TEMP%/flyonthewall-{whisper,spill}-<uuid>.*` | fly-asr per batch | see [fly-asr](fly-asr.md) |
 | `<data_dir>/recordings/<meeting folder>/transcript.*` mirrors | `storage.save_transcript` ([fly-storage](fly-storage.md)) | permanent |

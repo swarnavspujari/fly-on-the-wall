@@ -12,7 +12,7 @@
 
 use std::future::Future;
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,15 +25,29 @@ tokio::task_local! {
 
 /// Raised while background work should give the machine up.
 #[derive(Debug, Clone, Default)]
-pub struct StepAside(Arc<AtomicBool>);
+pub struct StepAside(Arc<Flag>);
+
+#[derive(Debug, Default)]
+struct Flag {
+    up: AtomicBool,
+    raised: AtomicUsize,
+}
 
 impl StepAside {
     pub fn set(&self, on: bool) {
-        self.0.store(on, Ordering::SeqCst);
+        if !self.0.up.swap(on, Ordering::SeqCst) && on {
+            self.0.raised.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.up.load(Ordering::SeqCst)
+    }
+
+    /// How often the flag has gone up: unchanged between two looks means the
+    /// work in between had the machine to itself, if it was down at the first.
+    pub fn times_raised(&self) -> usize {
+        self.0.raised.load(Ordering::SeqCst)
     }
 }
 
@@ -206,6 +220,15 @@ mod tests {
             c.arg("-c").arg(format!("sleep {secs}; echo done"));
             c
         }
+    }
+
+    #[test]
+    fn every_rise_of_the_flag_is_counted_once() {
+        let flag = StepAside::default();
+        for on in [false, true, true, false, true] {
+            flag.set(on);
+        }
+        assert_eq!((flag.is_set(), flag.times_raised()), (true, 2));
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ This crate defines the `AudioCapture` / `CaptureSession` traits and the one real
 - `crates/fly-audio/src/testtone.rs` — the contention bench's marker tone: `ToneSpec`, `TonePlayer` (default output, MMCSS, 1 s buffer) and `analyze` (padded / removed / inserted audio in a captured tone). Behind the `testtone` feature (src-tauri dev-dependency only), so it's not in the shipped app.
 - `crates/fly-audio/src/coreaudio_tap.rs` — **macOS only.** A Core Audio process tap feeds a private aggregate device and an IOProc. The 14.2+ symbols are resolved with `dlsym`. Also `TapHealth` silence detection and `preflight()`.
 - `crates/fly-audio/src/pulse_loopback.rs` — **Linux only.** `PulseRecorder` reads `@DEFAULT_MONITOR@` at 48 kHz on its own thread (PulseAudio or PipeWire).
-- `crates/fly-audio/src/win_volume.rs` — **Windows only.** Default render endpoint volume scalar and mute flag over COM.
+- `crates/fly-audio/src/win_volume.rs` — **Windows only.** Default render endpoint volume scalar and mute flag over COM, and `OutputWatch`: warn about a muted / 0% output only until this recording has heard system audio while it was silenced.
 - `crates/fly-audio/src/tap_messages.rs` — platform-neutral text for the macOS TCC problems (`BUNDLE_ID`, `PRIVACY_PANE`, the `tccutil` command, the silence banner), so CI can test it on every OS.
 - `crates/fly-audio/src/null.rs` — `NullAudioCapture`: a no-op backend. No code uses it, including tests.
 - `crates/fly-audio/src/mix.rs` — WAV read/write, linear resample, `normalize_peak`, `mix_tracks`, `write_mixdown` (16 kHz), `write_playback_mix`, and `read_audio_mono` (WAV or FLAC, same f32 samples).
@@ -48,7 +48,7 @@ This crate defines the `AudioCapture` / `CaptureSession` traits and the one real
 | WASAPI loopback (`build_loopback_channel`) | all (branch is a runtime `cfg!(windows)`) | input stream on the default output device | none |
 | WASAPI 400 ms buffer + timestamp gap detection + MMCSS (`build_recorder`, `TIMESTAMP_GAPS`, `sink::boost_capture_thread`) | Windows only (`cfg`) | other OSes keep the default buffer and count only ring overflows | contention bench (manual) |
 | `sink.rs` ring + writer | all | every channel on every OS | 4 unit tests (order, overflow, tail top-up, readable mid-recording) |
-| `win_volume.rs` + mute/0% warnings (`cpal_backend.rs:75-90`) | Windows | COM call on every `recording_status` poll | none |
+| `win_volume.rs` + mute/0% warnings (`CpalSession::warnings`) | Windows | COM call on every `recording_status` poll | none |
 | `pulse_loopback.rs` | Linux | needs a Pulse or PipeWire server; DECISIONS.md M13 says "not yet run on a Linux device" | none |
 | `coreaudio_tap.rs`, `CaptureHealth.tap` | macOS | needs 14.2+ (else `LoopbackUnsupported` → mic-only); a signed build plus the TCC grant, else zeros | none |
 | `preflight_system_audio` | all | real probe on macOS, the constant `Unsupported` elsewhere | serde shape only |
@@ -72,8 +72,8 @@ None.
 - `CaptureConfig.out_dir` (created with `create_dir_all`, `cpal_backend.rs:95`), all files named after `base_name`:
   - `<base>.mic.wav` — mono 16-bit at the input device's native rate. Written by the writer thread, header refreshed every second (a crash leaves a playable file).
   - `<base>.system.wav` — mono 16-bit at the WASAPI output's native rate, 48 kHz on Linux, the tap's rate on macOS. Only when loopback started.
-  - `<base>.mixed.wav` — 16 kHz mono mix of both channels, for ASR (`cpal_backend.rs:438-439`).
-  - `<base>.playback.wav` — native-rate mix, only when both channels exist. For a mic-only capture, `playback_path` points at the mic WAV (`cpal_backend.rs:443-455`).
+  - `<base>.mixed.wav` — 16 kHz mono ASR input of a mic-only capture. Two-channel captures have none: each channel is transcribed on its own (`cpal_backend.rs:438-439`).
+  - No listening mix: `playback_path` points at the mic WAV for a mic-only capture and is `None` for two channels, whose mix `derive::regenerate` builds when someone presses Play.
 - macOS probe: `<OS temp>/fotw-tap-preflight-<pid>.wav`, deleted after the probe (`coreaudio_tap.rs:180,197`).
 
 ### Network egress

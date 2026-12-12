@@ -459,9 +459,8 @@ fn under_mount(path: &Path, mount: &Path) -> bool {
 /// Free bytes on the disk holding `path` (the longest matching mount
 /// point). `None` when it can't be told; the job then doesn't wait for it.
 pub fn free_space(path: &Path) -> Option<u64> {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
-        .list()
         .iter()
         .filter(|d| under_mount(path, d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
@@ -1544,6 +1543,25 @@ pub async fn prepare_playback(
         path: Some(cache.to_string_lossy().into_owned()),
         needs_build: false,
     }))
+}
+
+/// Open a meeting's recording in the system's own player: what Play falls
+/// back to when the app's player can't play it. The same file the app would
+/// play, so both sides of the conversation, never just the microphone's.
+#[tauri::command]
+pub async fn open_playback(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let path = prepare_playback(app.clone(), state, meeting_id, true)
+        .await?
+        .and_then(|source| source.path)
+        .ok_or("this recording's audio is no longer stored")?;
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
