@@ -152,6 +152,7 @@ pub fn run() {
             recording::open_privacy_settings,
             live::live_status,
             audio_store::prepare_playback,
+            audio_store::open_playback,
             audio_store::storage_report,
             audio_store::dismiss_compress_notice,
             backups::backup_status,

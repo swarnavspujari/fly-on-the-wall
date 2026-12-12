@@ -6,6 +6,8 @@
 //! clusters that agglomerative thresholds cannot fix.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use fly_core::SpeakerTurn;
 
@@ -119,6 +121,16 @@ impl DiarizationEngine for SherpaDiarizeEngine {
     }
 }
 
+/// Raises its flag when dropped.
+#[derive(Default)]
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 impl SherpaDiarizeEngine {
     /// Everything but the audio that decides the result.
     fn settings_key(&self, opts: &DiarizeOptions) -> String {
@@ -192,9 +204,15 @@ impl SherpaDiarizeEngine {
             params.clone(),
             prefix.to_string(),
         );
+        // Dropping this future (the run was cancelled, or failed elsewhere)
+        // doesn't stop a blocking task, so it is told.
+        let dropped = StopOnDrop::default();
+        let gone = dropped.0.clone();
         // CPU-bound minute of work — off the async runtime.
         let refined = tokio::task::spawn_blocking(move || {
-            crate::refine::refine_with_vbx(&samples, &turns, &model, threads, &params, &must_pause)
+            crate::refine::refine_with_vbx(&samples, &turns, &model, threads, &params, &|| {
+                must_pause() || gone.load(Ordering::SeqCst)
+            })
         })
         .await
         .map_err(|e| DiarizeError::Engine(format!("vbx refinement task failed: {e}")))?
