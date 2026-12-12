@@ -1,10 +1,26 @@
 # Design: transcription hardware, spoken language, captions and model size
 
-Date: 2026-12-12. Status: draft for review.
+Date: 2026-12-12. Status: built for v2.6. Section 0 lists where the build differs.
 Stories: [2026-12-12-transcription-settings-user-stories.md](2026-12-12-transcription-settings-user-stories.md).
 Mockup: [2026-12-12-transcription-settings-mockup.html](2026-12-12-transcription-settings-mockup.html) (open in a browser; light and dark side by side).
 
 Everything uses the components in `frontend/src/components/ui.tsx` and the existing chip pattern in `Editor.tsx`. No new tokens or components beyond one shared language menu. Copy in quotes is exact. Values in `{braces}` are filled in.
+
+## 0. Where the build differs
+
+The sections below are the design as proposed, with copy updated where it changed.
+
+| Design | Build | Why |
+|---|---|---|
+| Hindi + English left to the backend (10.1) | Speech is cut into pieces of at most 15 s, and each piece is written in one language | Longer pieces lost whole sentences. A switch inside one piece can still be missed |
+| Offer of a smaller model (section 5) | Not built | No smaller model was shown to be as accurate |
+| Captions pause "to protect the recording" (section 4) | The row says only "Captions pause when this computer is busy." | Turning captions off didn't reduce lost audio in tests. Pausing is a precaution, and late captions are useless |
+| No notice for a GPU fallback (section 8) | One notice per reason when no graphics card could be used, with steps and a Settings button | The computer would otherwise stay slow without anyone knowing. A fallback within one run still has no notice |
+| The CPU finishes a failed run (section 2) | The next graphics card does, then the CPU. Two failed runs in a row pause a card for up to a week | Faster, and one failure no longer turns the card off for good |
+| Cards by name everywhere (section 2) | Windows only. macOS and Linux have Automatic and CPU only | Their engines can't list cards |
+| Muted warnings kept or dropped (section 6) | Kept, worded as "may", and cleared once the other side is heard | It depends on the sound device |
+| The chip alone carries the language (3.3) | A failed re-run also names the language it was asked for, and the next try starts from it | The chip goes back to the old transcript's language |
+| Captions banner at the top (section 4) | It stays in view while captions scroll | A pause was off screen in any long recording |
 
 ## 1. What changes
 
@@ -53,8 +69,8 @@ One shared component wraps `Select`. Options, in order: "English", "Hindi + Engl
 | Choice | Helper |
 |---|---|
 | English | "Only English is written. Other languages come out wrong or missing." |
-| Hindi + English | "Keeps both languages when people switch between them." |
-| Detect automatically | "Picks one language per stretch of speech. When people mix languages, some is missed." |
+| Hindi + English | "Keeps both languages when people switch between them. Hindi is written in Devanagari. English words may appear in either script." Then, when they apply: that it runs on this computer and not Groq, uses the Balanced model, or is slow without a graphics card |
+| Detect automatically | "Picks one language per stretch of speech. When people mix languages, some is missed. Hindi may come out as Urdu." |
 | Another language | "Only {language} is written. Other languages come out wrong or missing." |
 
 These are claims about output. Check each against real results before release. If Hindi + English fails the mixed recordings, don't ship the option under that name. If Hindi is always written in one script, add it: "Hindi is written in Devanagari."
@@ -74,7 +90,7 @@ A chip after the date chip, built like the folder chip: a styled label with a na
 | Recording, or recorded but not transcribed | Saves at once. No message |
 | Waiting or transcribing | Opens the dialog in 3.5 if the run can be stopped and restarted safely; otherwise disabled, tooltip "You can change this when the transcript is done." |
 | Transcript done | Opens the re-run dialog with the new language selected. Cancel puts the old one back |
-| Audio deleted | Plain chip, no menu, tooltip "The audio was deleted, so this can't be transcribed again." |
+| Audio deleted | Plain chip ("Language not known" if none was saved), no menu, tooltip "The audio was deleted, so this can't be transcribed again." |
 | Made before this feature | "Language" until chosen |
 | Import waiting | No chip; the import queue has the menu |
 | Save failed | The old value returns, with the app's error notice: "Couldn't save the language." |
@@ -103,7 +119,7 @@ Set `lang="hi"` on a transcript line or caption whose letters are mostly Devanag
 
 ## 4. Live captions
 
-`SettingsRow` "Live captions" in Settings › Recording, after "Transcribe when I stop", with a `Switch`. Helper: "Rough text while you record. Captions pause when this computer is busy, to protect the recording." It saves at once, like its neighbours, and applies at once.
+`SettingsRow` "Live captions" in Settings › Recording, after "Transcribe when I stop", with a `Switch`. Helper: "Rough text while you record. Captions pause when this computer is busy." It saves at once, like its neighbours, and applies at once.
 
 Two choices, not three. "On" without automatic pausing would let captions cost someone their audio.
 
@@ -121,6 +137,8 @@ Two choices, not three. "On" without automatic pausing would let captions cost s
 - Paused background work keeps its current "Waiting to transcribe (recording comes first)…" line.
 
 ## 5. Smaller speech models
+
+Not built (section 0). Kept for when a smaller model proves as accurate.
 
 After an upgrade the old model keeps working. Nothing downloads by itself. If a smaller model matched the old one in our tests and the swap frees at least 500 MB, show one `Notice` (neutral, `HardDrive` icon, the lowest priority, next to "Recordings compressed"), never during a recording or transcription:
 

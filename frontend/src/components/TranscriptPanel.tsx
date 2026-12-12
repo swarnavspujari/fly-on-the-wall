@@ -29,6 +29,8 @@ interface Props {
   /** Zoom-in: segment ids to highlight + scroll to (AI block sources). */
   highlightIds: string[];
   onTranscribe: () => void;
+  /** The language a re-run that failed was asked for, when it's known. */
+  failedIn?: string | null;
   /** Ask in which language, then transcribe this recording again. */
   onRerun: () => void;
   /** Install the whisper.cpp engine in-app (only meaningful when engine.managed). */
@@ -369,6 +371,7 @@ export default function TranscriptPanel({
   engine,
   engineInstalling,
   highlightIds,
+  failedIn = null,
   onTranscribe,
   onRerun,
   onInstallEngine,
@@ -530,6 +533,8 @@ export default function TranscriptPanel({
       .filter((o) => o.name),
   ];
 
+  const rerunFailed = `Re-transcription${failedIn ? ` in ${failedIn}` : ""} failed — showing the previous transcript.`;
+
   return (
     <div>
       {stage === "polishing" && stageBanner}
@@ -539,7 +544,7 @@ export default function TranscriptPanel({
       {engineMissing || downloadFailed ? (
         <div className="print:hidden mb-4">
           <div className="text-[12.5px]" style={{ color: "var(--text-3)" }}>
-            Re-transcription failed — showing the previous transcript.
+            {rerunFailed}
           </div>
           {engineMissing ? (
             <EngineMissingNotice
@@ -551,9 +556,10 @@ export default function TranscriptPanel({
               onOpenSettings={onOpenSettings}
             />
           ) : (
+            // the dialog shows which language the next try is in
             <DownloadFailedNotice
               error={pipelineError!}
-              onRetry={onTranscribe}
+              onRetry={onRerun}
               onOpenSettings={onOpenSettings}
             />
           )}
@@ -565,7 +571,7 @@ export default function TranscriptPanel({
             style={{ background: "var(--error-soft)", color: "var(--error-text)" }}
             role="alert"
           >
-            Re-transcription failed — showing the previous transcript. {briefError(pipelineError)}
+            {rerunFailed} {briefError(pipelineError)}
           </div>
         )
       )}

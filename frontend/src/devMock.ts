@@ -31,8 +31,11 @@
                                    → a state of Settings' "Transcription
                                      hardware" row (default: two graphics
                                      cards, not tested yet); "off-…" also
-                                     shows the "made on the CPU for now"
+                                     shows the "not using the graphics card"
                                      notice
+     fotwMockRerunFail = "1"       → "Re-run transcription" fails at the end
+                                     (a model download), keeping the old
+                                     transcript and its language
      fotwMockUpdate = "available" | "fail" → the startup update check (5 s
                                      after load) finds v2.4.0; Update now hangs
                                      in "Downloading", or fails
@@ -503,6 +506,20 @@ function mockRerun(meetingId: string, language: string) {
     ...[0, 40, 80].map((pct) => () => stage("transcribing", `GPU ${pct}%`)),
     () => stage("diarizing"),
     () => {
+      if (mockFlag("fotwMockRerunFail") === "1") {
+        // the old transcript stays, in its own language
+        mockRunLanguage = null;
+        const error = "model download failed: connection reset by peer";
+        mockPipelineFailures[meetingId] = error;
+        mockEmit("pipeline:progress", {
+          meeting_id: meetingId,
+          stage: "failed",
+          detail: null,
+          done: true,
+          error,
+        });
+        return;
+      }
       mockLanguages[meetingId] = language;
       mockRunLanguage = null;
       stage("done", null, true);

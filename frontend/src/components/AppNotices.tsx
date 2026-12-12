@@ -338,6 +338,13 @@ export default function AppNotices({
           icon={<Cpu size={18} strokeWidth={1.75} />}
           title={copy.title}
           steps={copy.steps}
+          actions={
+            copy.steps.length > 0 && (
+              <Button variant="outline" size="sm" onClick={onOpenEngineSettings}>
+                Settings
+              </Button>
+            )
+          }
           onDismiss={gpuOff.dismiss}
           dismissLabel="Dismiss"
         >

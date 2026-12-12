@@ -120,9 +120,10 @@ export default function LivePane({
   return (
     <div className="print:hidden">
       {/* Listening banner — primary-soft with a small violet waveform + beta
-          badge; plain while captions are paused or off */}
+          badge; plain while captions are paused or off. Sticky: the captions
+          scroll to the newest, and a pause must still be seen. */}
       <div
-        className="mb-4 flex items-center gap-3 rounded-lg border px-3.5 py-3"
+        className="sticky top-0 z-10 mb-4 flex items-center gap-3 rounded-lg border px-3.5 py-3"
         style={
           stopped
             ? { background: "var(--surface-2)", borderColor: "var(--line)" }
@@ -170,8 +171,8 @@ export default function LivePane({
         )}
       </div>
 
-      {/* Live segments — channel-level bubbles */}
-      <div ref={scrollRef}>
+      {/* Live segments — channel-level bubbles; the newest stops above the dock */}
+      <div ref={scrollRef} className="[&>*]:scroll-mb-32">
         {lines.length === 0 && listening && (
           <div
             className="flex items-center gap-2 py-2 text-[13px]"
@@ -211,7 +212,10 @@ export default function LivePane({
               <div className="min-w-0 max-w-[86%]">
                 <div
                   className={`mb-1 flex items-center gap-1.5 text-[11px] font-semibold ${self ? "justify-end" : ""}`}
-                  style={{ color: self ? "var(--spk-self)" : "var(--spk-teal)" }}
+                  // toward the text colour, so it reads on the dark theme too
+                  style={{
+                    color: `color-mix(in srgb, var(${self ? "--spk-self" : "--spk-teal"}) 60%, var(--text))`,
+                  }}
                 >
                   {self ? "You" : "Them"}
                   <span
