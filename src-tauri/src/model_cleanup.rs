@@ -52,6 +52,8 @@ pub struct Usage {
     pub max_quality: bool,
     /// `asr.model_id` (the Model picker), when set.
     pub model_override: Option<String>,
+    /// `asr.language`, the default for new meetings.
+    pub language: String,
     /// "Made on: Groq" (tier `cloud`): this computer's model only backs it up.
     pub groq_only: bool,
     /// `asr.use_gpu` (default on): the Vulkan build leads the chain.
@@ -74,6 +76,7 @@ impl Default for Usage {
             tier: "balanced".into(),
             max_quality: false,
             model_override: None,
+            language: "en".into(),
             groq_only: false,
             use_gpu: true,
             parakeet: false,
@@ -110,6 +113,11 @@ impl Usage {
             tier,
             max_quality: get("asr.max_quality").as_deref() == Some("true"),
             model_override: get("asr.model_id").filter(|s| !s.is_empty()),
+            language: fly_asr::language::resolve(
+                None,
+                None,
+                get(crate::language::SETTING_KEY).as_deref(),
+            ),
             use_gpu: get(crate::gpu::USE_GPU_KEY).as_deref() != Some("false"),
             parakeet: engine.as_deref().map(str::trim) == Some("parakeet"),
             live_enabled: get("live.enabled").as_deref() != Some("false"),
@@ -121,6 +129,12 @@ impl Usage {
 
     /// The whisper model id the pipeline asks for (before any stand-in).
     fn wanted_model(&self) -> String {
+        let wanted = self.settings_model();
+        crate::hw::model_for_language(&wanted, Some(&self.language)).to_string()
+    }
+
+    /// [`Self::wanted_model`] before the language has its say.
+    fn settings_model(&self) -> String {
         self.model_override.clone().unwrap_or_else(|| {
             crate::hw::default_model_for_tier(&self.tier, self.max_quality).to_string()
         })
@@ -128,7 +142,9 @@ impl Usage {
 
     /// What the wanted model does, as "Used for …" wording.
     fn transcription_phrase(&self) -> String {
-        if self.model_override.is_some() {
+        if self.wanted_model() != self.settings_model() {
+            "Hindi + English transcription".into()
+        } else if self.model_override.is_some() {
             "transcription (picked under Model)".into()
         } else if self.groq_only {
             "backing up Groq transcription".into()
@@ -1016,6 +1032,11 @@ mod tests {
         type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
         let cases: &[Case] = &[
             (&[("asr.tier", "light")], &[SMALL], "Fast transcription"),
+            (
+                &[("asr.tier", "light"), ("asr.language", "hi-en")],
+                &[SMALL, TURBO],
+                "Hindi + English",
+            ),
             (
                 &[("asr.tier", "balanced")],
                 &[SMALL, TURBO],

@@ -422,7 +422,8 @@ describe("App: a failure stays with its own meeting", () => {
   /** Transcribe when I stop: off, so the stop clears nothing on its way. */
   const autoTranscribeOff = async () => {
     const s = (await realInvoke("get_asr_settings", {})) as Record<string, unknown>;
-    await realInvoke("set_asr_settings", { update: { ...s, auto_transcribe: false } });
+    const update = { ...s, language: "en", auto_transcribe: false };
+    await realInvoke("set_asr_settings", { update });
   };
   /** The transcript panel of the open note's meeting: rendered, and clean. */
   const expectCleanPanel = async () => {

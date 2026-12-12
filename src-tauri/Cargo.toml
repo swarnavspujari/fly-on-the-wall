@@ -91,7 +91,7 @@ rusqlite.workspace = true
 ask-live = ["dep:fly-evals"]
 # The benchmark harnesses and the #[ignore]d end-to-end / live-service tests
 # in tests/. Off by default, so a plain `cargo test` doesn't compile and link
-# fourteen more binaries that have nothing to run in CI (the Windows and macOS
+# fifteen more binaries that have nothing to run in CI (the Windows and macOS
 # CI legs skip them; the Linux leg builds them with this feature on, so they
 # can't rot). Run one with:
 #   cargo test -p fly-app --features harnesses --test <name> -- --ignored --nocapture
@@ -127,6 +127,10 @@ required-features = ["harnesses"]
 
 [[test]]
 name = "extraction_runaway_live"
+required-features = ["harnesses"]
+
+[[test]]
+name = "language_e2e"
 required-features = ["harnesses"]
 
 [[test]]

@@ -3,9 +3,9 @@ import type { Meeting, ModelProgress, Transcript } from "../types";
 import { ChevronDown, FileDown, Plus, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { fmtElapsed } from "./RecordingBar";
-import { useConfirm } from "./confirm";
 import { Avatar, Button, ProgressBar, SectionLabel, speakerColor } from "./ui";
 import { briefError, selectPipelineNotice } from "../pipelineNotice";
+import { textLang } from "../languageModel";
 import { WHISPER_ENGINE_ID } from "../types";
 
 interface Props {
@@ -29,6 +29,8 @@ interface Props {
   /** Zoom-in: segment ids to highlight + scroll to (AI block sources). */
   highlightIds: string[];
   onTranscribe: () => void;
+  /** Ask in which language, then transcribe this recording again. */
+  onRerun: () => void;
   /** Install the whisper.cpp engine in-app (only meaningful when engine.managed). */
   onInstallEngine: () => void;
   /** Open Settings deep-linked to the transcription-engine row or the Groq
@@ -368,13 +370,13 @@ export default function TranscriptPanel({
   engineInstalling,
   highlightIds,
   onTranscribe,
+  onRerun,
   onInstallEngine,
   onOpenSettings,
   onRelabel,
   onAssignNewAttendee,
   onEditSegment,
 }: Props) {
-  const confirm = useConfirm();
   const segRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   // Cleaned-by-default when the polish pass has run; "Raw" shows the exact
   // ASR output. Edits apply to both variants (same segment ids).
@@ -611,17 +613,7 @@ export default function TranscriptPanel({
             size="sm"
             title="Re-process this recording with the current model settings"
             startIcon={<RefreshCw size={13} strokeWidth={1.75} />}
-            onClick={() =>
-              void confirm({
-                title: "Re-run transcription for this meeting?",
-                message:
-                  "This reprocesses the recording with your current model settings and replaces the transcript. Manual line edits and speaker renames for this meeting will be lost.",
-                confirmLabel: "Re-run transcription",
-                tone: "danger",
-              }).then((ok) => {
-                if (ok) onTranscribe();
-              })
-            }
+            onClick={onRerun}
           >
             Re-run transcription
           </Button>
@@ -687,6 +679,7 @@ export default function TranscriptPanel({
                 contentEditable
                 suppressContentEditableWarning
                 spellCheck={false}
+                lang={textLang(seg.text)}
                 onFocus={(e) => (e.currentTarget.style.borderColor = "var(--primary)")}
                 onBlur={(e) => {
                   e.currentTarget.style.borderColor = "var(--line)";

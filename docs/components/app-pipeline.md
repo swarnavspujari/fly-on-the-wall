@@ -35,7 +35,8 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | Command | Arguments | Returns | Called from (UI) |
 |---|---|---|---|
 | `cancel_transcription` | `meeting_id: String` | `Result<(), String>`. Always ends in a terminal `cancelled` event, now or once the run unwinds. | `ui-import` (`App.tsx:682` `cancelImportTranscribe`, the ImportQueue Cancel), via `api.cancelTranscription` |
-| `transcribe_meeting` | `meeting_id: String` | `Result<(), String>`. Enqueues; emits `waiting` | `ui-app-shell` (`App.tsx:726` auto-transcribe on stop, `App.tsx:763` Transcribe button, `App.tsx:1113` notice Retry), via `api.transcribeMeeting` |
+| `transcribe_meeting` | `meeting_id: String, language: Option<String>` | `Result<(), String>`. Enqueues; emits `waiting`. With a language, a run already waiting or going starts over in it (`scheduler::restart_in`) | `ui-app-shell` (`App.tsx:726` auto-transcribe on stop, `App.tsx:763` Transcribe button, `App.tsx:1113` notice Retry), via `api.transcribeMeeting` |
+| `get_meeting_language`, `set_meeting_language` | `meeting_id`, (`language: Option<String>`) | The meeting's own choice (`None`: follows the default). Setting fails with `"busy"` while the meeting waits or transcribes | `LanguageMenu.tsx` |
 | `get_transcript` | `meeting_id: String` | `Result<Option<Transcript>, String>` | `ui-app-shell` (`App.tsx:405`, `:555`, `:795`), via `api.getTranscript` |
 | `get_cleaned_transcript` | `meeting_id: String` | `Result<Option<Transcript>, String>` (the polished variant) | `ui-app-shell` (`App.tsx:406`, `:556`, `:769`, `:796`), via `api.getCleanedTranscript` |
 | `relabel_speaker` | `meeting_id, speaker_key, label: String` | `Result<Transcript, String>` | `ui-editor` (`App.tsx:820`, passed to the transcript speaker menu), via `api.relabelSpeaker` |
@@ -81,7 +82,7 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `asr.use_groq` | R/W | No | Groq first, with the local chain as fallback |
 | `asr.max_quality` | R/W | No | large-v3 instead of the tier default |
 | `asr.auto_transcribe` | R (`asr_commands.rs:305`)/W | No | the frontend calls `transcribe_meeting` on stop when true |
-| `asr.language` | R only (`pipeline.rs:234`) | No | `auto` or a language code; unset means `en`. **No command writes it** (searched `src-tauri/src` and `frontend/src`), so the app always transcribes as English |
+| `asr.language` (`language::SETTING_KEY`) | R (`language.rs`, `run_with`, `model_cleanup`), W (`set_asr_settings`) | No | Default spoken language: `en` (also when unset), `hi-en` (Hindi + English), `auto` or a language code (`fly_asr::language`). `meetings.language` overrides it for one meeting and `transcription_jobs.language` for one run; `run_with` writes the language used to the meeting when the transcript is saved. `hi-en` never goes to Groq or Parakeet and never uses the small model (`hw::model_for_language`) |
 | `asr.use_gpu` (`gpu::USE_GPU_KEY`) | R/W | No | GPU switch. Turning it off then on clears `asr.gpu_bench` (`asr_commands.rs:372-377`) |
 | `asr.gpu_bench` (`gpu::BENCH_KEY`) | R; W via `gpu::record_runtime_failure` after a GPU tier failure (`pipeline.rs:670-673`) | No | per-model GPU/CPU verdict; `cpu` pins the chain to CPU (`pipeline.rs:1313-1315`) |
 | `hw.cache` (`hw::CACHE_KEY`) | R/W (`asr_commands.rs:255-271`) | No | cached hardware profile |
@@ -182,7 +183,6 @@ A GPU tier failure pins that model to CPU for later meetings. A cloud failure ne
 - The cancel unwind (`Tick::Cancelled` → `finish_cancelled` → purge) has no test. The `spawn` loops are covered through their tauri-free cores: `handle_tick` (a finished job only queues its pass), `run_next_ai_job` (the `done` event, `embed_notify`, compression nudge, recording gate) and `tick` (waits only for its own meeting's running pass), in `scheduler.rs` tests.
 - Deleting a note while its meeting is `polishing`, or mid-re-diarize: `scheduler::cancel` reports running, `delete_note` skips the purge (`commands.rs:305-314`), and nothing purges later. The meeting row, transcript and recordings folder are orphaned (inferred from code).
 - `relabel_speaker` and `edit_transcript_segment` don't check for a running re-transcribe, which then overwrites them (inferred).
-- `asr.language` has no writer.
 
 ## Changing it safely
 - Run `cargo test -p fly-app` (unit + `scheduling.rs`). With artifacts installed, also run the ignored `pipeline_e2e`, `rediarize_e2e` and `scheduling_e2e` (`--features harnesses --test <name> -- --ignored --nocapture`).

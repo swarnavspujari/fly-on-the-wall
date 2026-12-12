@@ -91,6 +91,8 @@ pub enum ChunkOutcome {
 pub struct LiveCaptioner {
     cursors: [ChannelCursor; 2],
     tmp_dir: PathBuf,
+    /// Spoken language of the next chunk (`None`: detect it).
+    pub language: Option<String>,
 }
 
 impl LiveCaptioner {
@@ -114,6 +116,7 @@ impl LiveCaptioner {
                 },
             ],
             tmp_dir,
+            language: None,
         }
     }
 
@@ -142,7 +145,7 @@ impl LiveCaptioner {
                     continue;
                 }
                 let opts = fly_asr::TranscribeOptions {
-                    language: None,
+                    language: self.language.clone(),
                     prompt: (!cur.prompt_tail.is_empty()).then(|| cur.prompt_tail.clone()),
                     ..Default::default()
                 };
@@ -340,6 +343,12 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
             continue;
         }
 
+        // per tick: the choice can change while recording
+        captioner.language = {
+            let state = app.state::<AppState>();
+            let storage = state.storage.lock().unwrap();
+            crate::language::for_captions(&storage, &meeting_id)
+        };
         for outcome in captioner.tick(&engine, &stop).await {
             match outcome {
                 ChunkOutcome::Text {

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
+import { textLang } from "../languageModel";
+import { HINDI_ENGLISH } from "../settingsModel";
 import { Badge } from "./ui";
 import { fmtElapsed } from "./RecordingBar";
 
@@ -20,7 +22,14 @@ interface LiveStatus {
 /** Live partial transcript while a recording runs (beta): channel-level
  *  attribution only — the full diarized transcript replaces this after Stop.
  *  Rendered inside the Transcript view as the design's "Listening" banner. */
-export default function LivePane({ meetingId }: { meetingId: string }) {
+export default function LivePane({
+  meetingId,
+  language = null,
+}: {
+  meetingId: string;
+  /** What the meeting will be transcribed in, once known. */
+  language?: string | null;
+}) {
   const [segments, setSegments] = useState<LiveSegment[]>([]);
   const [status, setStatus] = useState<LiveStatus | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -89,6 +98,11 @@ export default function LivePane({ meetingId }: { meetingId: string }) {
           {status?.state === "unavailable"
             ? status.detail
             : "Listening — live, rough transcript. Full diarized transcript arrives after Stop."}
+          {language === HINDI_ENGLISH && status?.state !== "unavailable" && (
+            <span className="mt-0.5 block font-normal">
+              Live captions get much of the Hindi wrong. The full transcript uses a better model.
+            </span>
+          )}
         </span>
         <Badge tone="primary" uppercase>
           beta
@@ -135,6 +149,7 @@ export default function LivePane({ meetingId }: { meetingId: string }) {
                 </div>
                 <div
                   className="rounded-xl border px-3 py-1.5 text-[13.5px] leading-normal"
+                  lang={textLang(s.text)}
                   style={{
                     borderColor: "var(--line)",
                     color: "var(--text)",

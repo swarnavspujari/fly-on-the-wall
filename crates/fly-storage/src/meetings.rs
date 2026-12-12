@@ -228,6 +228,33 @@ impl Storage {
         Ok(())
     }
 
+    /// The spoken language chosen for this meeting; `None` when it follows the
+    /// default in Settings.
+    pub fn meeting_language(&self, id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT language FROM meetings WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("meeting {id}")))
+    }
+
+    /// Set the meeting's spoken language (`None`: follow the default). Its
+    /// manifest carries it, so a copied folder keeps it.
+    pub fn set_meeting_language(&self, id: &str, language: Option<&str>) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE meetings SET language = ?1 WHERE id = ?2",
+            (language, id),
+        )?;
+        if n == 0 {
+            return Err(StorageError::NotFound(format!("meeting {id}")));
+        }
+        if let Err(e) = self.refresh_recording_manifest(id) {
+            tracing::warn!(meeting_id = id, error = %e, "couldn't refresh a meeting's manifest");
+        }
+        Ok(())
+    }
+
     /// Rewrite the manifest of every recorded meeting attached to these
     /// notes, after an edit that changes what a manifest carries (the note's
     /// title, the folder path it's filed under). The startup backfill only

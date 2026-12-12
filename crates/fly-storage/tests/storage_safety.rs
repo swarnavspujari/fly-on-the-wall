@@ -89,6 +89,7 @@ fn fresh_database_never_creates_unlinked() {
         folder_path: None,
         keep_local: None,
         folder_keep_local: None,
+        language: None,
     };
     std::fs::write(
         meeting_dir.join(RECORDING_MANIFEST),

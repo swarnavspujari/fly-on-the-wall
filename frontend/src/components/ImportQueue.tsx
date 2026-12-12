@@ -10,6 +10,7 @@ import {
   type ImportFileStatus,
 } from "../importProgress";
 import { briefError } from "../pipelineNotice";
+import { ImportLanguageRow } from "./LanguageMenu";
 import { Button } from "./ui";
 
 /** Shown in place of the notes editor while a note created from imported
@@ -33,6 +34,7 @@ interface Props {
   /** The queue changed by hand (a file removed, a drag finished): the files
    *  before and after, top to bottom. */
   onFilesChange?: (before: ImportFile[], after: ImportFile[]) => void;
+  onError?: (message: string) => void;
 }
 
 /** Header copy per running stage (import-flow wording, not the transcript
@@ -59,6 +61,7 @@ export default function ImportQueue({
   onRetry,
   onCancel,
   onFilesChange,
+  onError,
 }: Props) {
   const [files, setFiles] = useState<ImportFile[]>(staged.files);
   const [clicked, setClicked] = useState(false);
@@ -246,6 +249,7 @@ export default function ImportQueue({
           )}
         </div>
       </div>
+      <ImportLanguageRow meetingId={staged.meeting_id} disabled={running} onError={onError} />
       <div>
         {files.map((f, i) => {
           const cause = f.error ? null : failure(f);

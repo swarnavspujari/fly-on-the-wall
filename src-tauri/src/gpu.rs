@@ -44,6 +44,18 @@ pub fn enabled(storage: &fly_storage::Storage) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the next local transcription should run on a graphics card: there
+/// is one the app can use, it isn't switched off, and no test or failure has
+/// ruled it out. For wording only ("this will be slow").
+pub fn expected(storage: &fly_storage::Storage, hw: &crate::hw::HwInfo) -> bool {
+    #[cfg(target_os = "macos")]
+    let usable = is_apple_silicon();
+    #[cfg(not(target_os = "macos"))]
+    let usable = cfg!(windows) && hw.gpu_name.is_some();
+    let _ = hw;
+    usable && enabled(storage) && !stored(storage).is_some_and(|b| b.verdict == "cpu")
+}
+
 pub fn stored(storage: &fly_storage::Storage) -> Option<GpuBench> {
     storage
         .get_setting(BENCH_KEY)

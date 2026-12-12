@@ -830,6 +830,21 @@ export default function App() {
     await api.transcribeMeeting(openMeeting.id);
   };
 
+  // The re-run dialog's yes. A run already under way starts over: its stage
+  // stays on screen until the backend reports the new one.
+  const transcribeIn = async (language: string) => {
+    if (!openMeeting) return;
+    const { id } = openMeeting;
+    setPipelineError(null);
+    setPipeStage((s) => s ?? "starting");
+    try {
+      await api.transcribeMeeting(id, language);
+    } catch (e) {
+      setError(String(e));
+      if (openMeetingIdRef.current === id) setPipeStage(await api.pipelineStage(id));
+    }
+  };
+
   // Edits and renames apply to both variants backend-side; refresh the
   // cleaned copy so whichever view is showing reflects the change.
   const refreshCleaned = async (meetingId: string) => {
@@ -1127,6 +1142,8 @@ export default function App() {
             onStartScreen={(target) => void startScreen(target)}
             onStopScreen={() => void stopScreen()}
             onTranscribe={() => void transcribeNow()}
+            onTranscribeIn={(language) => void transcribeIn(language)}
+            onError={setError}
             onImportTranscribe={(order) => void importTranscribe(order)}
             onImportCancel={() => void cancelImportTranscribe()}
             onInstallEngine={() => void installEngine()}

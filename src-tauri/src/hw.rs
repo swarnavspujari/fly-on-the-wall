@@ -134,6 +134,17 @@ fn detect_any_gpu_name() -> Option<String> {
     None
 }
 
+/// The model for a meeting that mixes Hindi and English, when the settings
+/// ask for `wanted`: never the small one, which gets at least half the
+/// words wrong there (large-v3-turbo: about a fifth).
+pub fn model_for_language<'a>(wanted: &'a str, language: Option<&str>) -> &'a str {
+    if language == Some(fly_asr::language::HINDI_ENGLISH) && wanted == "ggml-small-q5_1" {
+        default_model_for_tier("balanced", false)
+    } else {
+        wanted
+    }
+}
+
 /// Default whisper model for a tier (spec §6.2 + docs/MODELS.md).
 pub fn default_model_for_tier(tier: &str, max_quality: bool) -> &'static str {
     if max_quality {

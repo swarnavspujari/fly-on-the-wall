@@ -246,6 +246,29 @@ describe("Settings overlay", () => {
     await api.setAsrSettings({ ...setAsr.mock.calls[0][0], tier: "balanced" });
   });
 
+  it("the default spoken language is saved with the transcript settings", async () => {
+    const setAsr = vi.spyOn(api, "setAsrSettings");
+    await open();
+    const menu = $<HTMLSelectElement>('select[aria-label="Spoken language"]')!;
+    expect(menu.value).toBe("en");
+    const helper = () => document.getElementById(menu.getAttribute("aria-describedby")!)!;
+    expect(helper().textContent).toContain("Only English is written.");
+    await act(async () => {
+      menu.value = "hi-en";
+      menu.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(helper().textContent).toContain("Keeps both languages");
+    // the note follows the unsaved draft beside it
+    expect(helper().textContent).not.toContain("Balanced model");
+    await click(byText('[role="radio"]', "Fast"));
+    expect(helper().textContent).toContain("Balanced model");
+    await click(byText(".fly-settings-savebar button", "Save changes"));
+    expect(setAsr).toHaveBeenCalledWith(
+      expect.objectContaining({ language: "hi-en", tier: "light" }),
+    );
+    await api.setAsrSettings({ ...setAsr.mock.calls[0][0], language: "en", tier: "balanced" });
+  });
+
   it("Groq shows the key field and cloud badge; Discard puts everything back", async () => {
     const setAsr = vi.spyOn(api, "setAsrSettings");
     const onClose = await open();

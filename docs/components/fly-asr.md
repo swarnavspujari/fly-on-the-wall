@@ -74,7 +74,7 @@ The HTTP client is `reqwest::Client::new()` with **no timeout**. The local engin
 ### External processes
 | Process | Args | Notes |
 |---|---|---|
-| `whisper-cli` (CPU build, or the Vulkan/Metal build the app chooses) | `-m <model> -f <chunk.wav> -oj -of <base> -ml 1 -sow -t <threads> -l <lang or auto>`, plus optional `-mc <n>`, `--prompt <p>`, `-ng` (`run_whisper_cli`) | On Windows: `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS`. Stderr device lines are logged at debug. A non-zero exit becomes `AsrError::Engine` with 500 chars of stderr. No timeout. |
+| `whisper-cli` (CPU build, or the Vulkan/Metal build the app chooses) | `-m <model> -f <chunk.wav> -oj -of <base> -ml 1 -sow -t <threads> -l <lang or auto>`, plus optional `-mc <n>`, `--prompt <p>`, `-ng` (`cli_args`, `run_whisper_cli`). Hindi + English passes several `-f`/`-of` pairs (pieces of at most 28 s, each detected on its own), `-l auto -mc 48 --carry-initial-prompt --prompt …`, then runs pieces detected as a third language again with `-l hi` | On Windows: `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS`. Stderr device lines are logged at debug. A non-zero exit becomes `AsrError::Engine` with 500 chars of stderr. No timeout. |
 | `parakeet-cli` (beside `whisper-cli` in the CPU or Vulkan zip) | `-m <model> -f <chunk.wav> -t <threads> -ps`, plus `-ng` when `force_cpu` | Same Windows flags as `whisper-cli`. Words come from the `-ps` stderr token dump (10 ms ticks). If the CLI reports tokens but none parse, that is an error ("token dump format changed?"). No timeout. |
 
 GPU vs CPU: the crate only knows `force_cpu` (`-ng`). The app chooses the executable and the flag per OS: a benchmark-gated Vulkan build on Windows, guarded Metal on Apple Silicon, otherwise CPU (`pipeline::local_tier_specs` / `local_tiers`). Parakeet tiers, when enabled, go ahead of the whisper chain and never pin whisper's GPU verdict (`pipeline::parakeet_tiers`).
@@ -104,7 +104,7 @@ None stored. `GroqEngine.api_key` comes from the caller: the app reads keychain 
   - Engines poll `cancel` between batches and inside cloud sleeps (about once a second), then return `AsrError::Cancelled`, whose Display equals `CANCELLED_MARKER`.
   - A request already in flight (an HTTP upload, or a `whisper-cli` or `parakeet-cli` run) is not interrupted.
 - **Checkpoints are reused only for the identical plan.**
-  - The key covers engine, model, language and the span layout. A mismatched or corrupt file starts empty.
+  - The key covers engine, model, language and the span layout (for Hindi + English, the pieces and how they are decoded). A mismatched or corrupt file starts empty.
   - A resumed run never mixes batches from a different engine or model.
   - Writes go to a tmp file that is then renamed. This is the response to the 586-minute import that re-decoded three times.
 - **No prompt biasing.** The pipeline passes `prompt: None` and `max_context: Some(0)`. Do not synthesize a prompt in Groq.
@@ -124,7 +124,7 @@ None stored. `GroqEngine.api_key` comes from the caller: the app reads keychain 
 | ignored e2e/harness (never in CI) | `src-tauri/tests/pipeline_e2e.rs`, `rediarize_e2e.rs`, `scheduling_e2e.rs`, `accuracy_harness.rs` | 5 | The real `whisper-cli` (and, in the harness, Parakeet) via the app pipeline. They skip when the developer's data-dir artifacts are missing. |
 
 **Known gaps:**
-- **The CLI argument vectors aren't pinned.** No test pins either one (`-ml 1 -sow -oj`, `-mc 0`, `-ng`, `-l en`; Parakeet's `-ps`). Both are built inline, so dropping `-mc 0` (the anti-hallucination setting) passes CI.
+- **Parakeet's CLI argument vector isn't pinned** by a test (`-ps`); whisper's is (`whisper_cpp::cli_args`).
 - **The Groq upload loop has no fake-server test.** The loop runs pacer, then spill, then retry, then sleep. A 429 with `retry-after`, network backoff, the spill decision and quota-wait progress events are each tested only as pure functions.
 - **Nothing can time out:** not the Groq request, not `whisper-cli`, not `parakeet-cli`. A hang stalls the app's single transcription worker, and Cancel can't reach it. This is untested and unmitigated.
 - **Cancel tests stop too early.** Every cancel test cancels before the first batch, so cancelling after a decoded batch (checkpoint kept, run aborted) is untested.

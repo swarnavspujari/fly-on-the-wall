@@ -26,7 +26,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     id: "transcripts",
     title: "Transcripts",
     keywords:
-      "quality fast balanced best made on groq cloud key model whisper maximum gpu graphics card vulkan speed test engine models download disk hardware computer ram cpu cores vram api key keychain fallback",
+      "language hindi english spoken multilingual quality fast balanced best made on groq cloud key model whisper maximum gpu graphics card vulkan speed test engine models download disk hardware computer ram cpu cores vram api key keychain fallback",
   },
   {
     id: "ai",
@@ -109,6 +109,8 @@ export interface AsrDraft {
   modelId: string;
   maxQuality: boolean;
   useGpu: boolean;
+  /** Default spoken language. */
+  language: string;
 }
 
 const QUALITIES: Quality[] = ["light", "balanced", "best"];
@@ -128,6 +130,7 @@ export function asrDraftFrom(s: AsrSettings): AsrDraft {
     modelId: s.model_id ?? "",
     maxQuality: s.max_quality,
     useGpu: s.use_gpu,
+    language: s.language.value,
   };
 }
 
@@ -149,6 +152,7 @@ export function asrUpdateFrom(
     max_quality: draft.maxQuality,
     auto_transcribe: autoTranscribe,
     use_gpu: draft.useGpu,
+    language: draft.language,
     groq_key: groqKey ? groqKey : null,
   };
 }
@@ -163,7 +167,8 @@ export function isAsrDirty(draft: AsrDraft, saved: AsrSettings | null, groqKey: 
     (draft.madeOn !== "groq" && draft.quality !== base.quality) ||
     draft.modelId !== base.modelId ||
     draft.maxQuality !== base.maxQuality ||
-    draft.useGpu !== base.useGpu
+    draft.useGpu !== base.useGpu ||
+    draft.language !== base.language
   );
 }
 
@@ -171,8 +176,18 @@ export function isAsrDirty(draft: AsrDraft, saved: AsrSettings | null, groqKey: 
  *  model a tier uses when no specific model is chosen. */
 export function defaultModelForTier(tier: string, maxQuality: boolean): string {
   if (maxQuality) return "ggml-large-v3-q5_0";
-  return tier === "light" ? "ggml-small-q5_1" : "ggml-large-v3-turbo-q5_0";
+  return tier === "light" ? SMALL_MODEL : "ggml-large-v3-turbo-q5_0";
 }
+
+export const SMALL_MODEL = "ggml-small-q5_1";
+/** fly_asr::language::HINDI_ENGLISH. */
+export const HINDI_ENGLISH = "hi-en";
+
+/** Mirrors hw::model_for_language: the small model can't do Hindi. */
+export const modelForLanguage = (wanted: string, language: string): string =>
+  language === HINDI_ENGLISH && wanted === SMALL_MODEL
+    ? defaultModelForTier("balanced", false)
+    : wanted;
 
 /** The model the local engine will load for this draft. */
 export function effectiveModel(
@@ -180,7 +195,8 @@ export function effectiveModel(
   models: ModelStatus[],
 ): { id: string; model: ModelStatus | null } {
   const tier = draft.madeOn === "groq" ? "cloud" : draft.quality;
-  const id = draft.modelId || defaultModelForTier(tier, draft.maxQuality);
+  const wanted = draft.modelId || defaultModelForTier(tier, draft.maxQuality);
+  const id = modelForLanguage(wanted, draft.language);
   return { id, model: models.find((m) => m.id === id) ?? null };
 }
 

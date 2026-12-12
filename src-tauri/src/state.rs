@@ -29,6 +29,10 @@ pub struct AppState {
     /// import cancelled). Engines poll this between batches; the pipeline
     /// clears a meeting's entry when a fresh run starts.
     pub cancel_requests: Mutex<std::collections::HashSet<String>>,
+    /// Meetings whose run is being stopped to start over in this spoken
+    /// language (`scheduler::restart_in`): the worker queues them again when
+    /// the run ends.
+    pub restart_requests: Mutex<std::collections::HashMap<String, String>>,
     /// At most one screen capture at a time.
     pub screen: Mutex<Option<ActiveScreenRecording>>,
     /// Nudges the transcription queue worker (job enqueued, recording
@@ -210,6 +214,7 @@ impl AppState {
             secrets,
             pipeline_stage: Mutex::new(HashMap::new()),
             cancel_requests: Mutex::new(std::collections::HashSet::new()),
+            restart_requests: Mutex::new(std::collections::HashMap::new()),
             screen: Mutex::new(None),
             jobs_notify: tokio::sync::Notify::new(),
             ollama: Mutex::new(None),

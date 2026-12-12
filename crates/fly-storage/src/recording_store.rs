@@ -76,6 +76,7 @@ fn merged_manifest(
     m.started_at = m.started_at.or(from_rows.started_at);
     m.attendees = m.attendees.or(from_rows.attendees);
     m.attendees_confirmed = m.attendees_confirmed.or(from_rows.attendees_confirmed);
+    m.language = m.language.or(from_rows.language);
     m.keep_local = either_keeps_local(m.keep_local, from_rows.keep_local);
     match (&m.folder_path, &from_rows.folder_path) {
         (None, Some(_)) => {

@@ -178,7 +178,16 @@ export const api = {
     invoke<Meeting>("update_meeting_started_at", { meetingId, startedAt }),
 
   // transcription
-  transcribeMeeting: (meetingId: string) => invoke<void>("transcribe_meeting", { meetingId }),
+  /** With a `language`, in that one: a run already under way starts over, and
+   *  the meeting takes it once the new transcript is saved. */
+  transcribeMeeting: (meetingId: string, language: string | null = null) =>
+    invoke<void>("transcribe_meeting", { meetingId, language }),
+  /** Null: nothing chosen, so it follows the default in Settings. */
+  getMeetingLanguage: (meetingId: string) =>
+    invoke<string | null>("get_meeting_language", { meetingId }),
+  /** Fails with "busy" while the meeting is waiting or transcribing. */
+  setMeetingLanguage: (meetingId: string, language: string | null) =>
+    invoke<void>("set_meeting_language", { meetingId, language }),
   getTranscript: (meetingId: string) => invoke<Transcript | null>("get_transcript", { meetingId }),
   // The LLM-polished transcript variant (null until polishTranscript runs).
   getCleanedTranscript: (meetingId: string) =>

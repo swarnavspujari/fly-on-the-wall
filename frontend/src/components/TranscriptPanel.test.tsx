@@ -3,8 +3,6 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Meeting, Transcript } from "../types";
-import { ConfirmProvider } from "./confirm";
-import { confirmChoice, confirmDialog, confirmTitle } from "./confirmTesting";
 import TranscriptPanel from "./TranscriptPanel";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -45,64 +43,62 @@ afterEach(() => {
   host = null;
 });
 
-const flush = async () => {
-  for (let i = 0; i < 3; i++) await act(async () => {});
-};
-
-function render(onTranscribe: () => void) {
+function render(
+  onTranscribe: () => void,
+  onRerun: () => void,
+  segments: Transcript["segments"] = transcript.segments,
+) {
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
   act(() =>
     root!.render(
-      <ConfirmProvider>
-        <TranscriptPanel
-          meeting={meeting}
-          transcript={transcript}
-          cleaned={null}
-          stage={null}
-          stageDetail={null}
-          modelProgress={null}
-          pipelineError={null}
-          engine={{ installed: true, managed: true }}
-          engineInstalling={false}
-          highlightIds={[]}
-          onTranscribe={onTranscribe}
-          onInstallEngine={() => {}}
-          onOpenSettings={() => {}}
-          onRelabel={() => {}}
-          onAssignNewAttendee={() => {}}
-          onEditSegment={() => {}}
-        />
-      </ConfirmProvider>,
+      <TranscriptPanel
+        meeting={meeting}
+        transcript={{ ...transcript, segments }}
+        cleaned={null}
+        stage={null}
+        stageDetail={null}
+        modelProgress={null}
+        pipelineError={null}
+        engine={{ installed: true, managed: true }}
+        engineInstalling={false}
+        highlightIds={[]}
+        onTranscribe={onTranscribe}
+        onRerun={onRerun}
+        onInstallEngine={() => {}}
+        onOpenSettings={() => {}}
+        onRelabel={() => {}}
+        onAssignNewAttendee={() => {}}
+        onEditSegment={() => {}}
+      />,
     ),
   );
 }
 
-const rerun = () =>
-  [...host!.querySelectorAll("button")].find((b) => b.textContent === "Re-run transcription")!;
-
-describe("TranscriptPanel › Re-run transcription", () => {
-  it("asks first, and Cancel leaves the transcript alone", async () => {
+describe("TranscriptPanel", () => {
+  it("leaves the re-run question to the note, and starts nothing itself", async () => {
     const onTranscribe = vi.fn();
-    render(onTranscribe);
-    await act(async () => rerun().click());
-    expect(confirmTitle()).toBe("Re-run transcription for this meeting?");
-    expect(confirmDialog()!.textContent).toContain("will be lost");
-    expect(confirmDialog()!.dataset.tone).toBe("danger");
-    expect(onTranscribe).not.toHaveBeenCalled(); // nothing starts while it asks
-    await act(async () => confirmChoice(false).click());
-    await flush();
+    const onRerun = vi.fn();
+    render(onTranscribe, onRerun);
+    const rerun = [...host!.querySelectorAll("button")].find(
+      (b) => b.textContent === "Re-run transcription",
+    )!;
+    await act(async () => rerun.click());
+    expect(onRerun).toHaveBeenCalledTimes(1);
     expect(onTranscribe).not.toHaveBeenCalled();
-    expect(host!.textContent).toContain("Hello.");
   });
 
-  it("re-runs once you confirm", async () => {
-    const onTranscribe = vi.fn();
-    render(onTranscribe);
-    await act(async () => rerun().click());
-    await act(async () => confirmChoice(true).click());
-    await flush();
-    expect(onTranscribe).toHaveBeenCalledTimes(1);
+  it("marks Hindi lines for screen readers", () => {
+    render(
+      () => {},
+      () => {},
+      [
+        { ...transcript.segments[0], id: "a", text: "Good morning." },
+        { ...transcript.segments[0], id: "b", text: "आज हम बजट देखेंगे" },
+      ],
+    );
+    const lines = [...host!.querySelectorAll("[contenteditable]")];
+    expect(lines.map((l) => l.getAttribute("lang"))).toEqual([null, "hi"]);
   });
 });
