@@ -483,6 +483,34 @@ const mockEmit = (event: string, payload: unknown) =>
     payload,
   );
 
+/* Spoken language per meeting (get/set_meeting_language). m1 was transcribed
+   in English; the others follow the default or predate the feature. */
+const mockLanguages: Record<string, string | null> = { m1: "en" };
+
+/** transcribe_meeting with a language: a short run, then the meeting has it. */
+let mockRerunTimers: number[] = [];
+let mockRunLanguage: { meetingId: string; language: string } | null = null;
+function mockRerun(meetingId: string, language: string) {
+  for (const t of mockRerunTimers) window.clearTimeout(t);
+  mockRunLanguage = { meetingId, language };
+  const stage = (stage: string, detail: string | null = null, done = false) =>
+    mockEmit("pipeline:progress", { meeting_id: meetingId, stage, detail, done, error: null });
+  const local = language === "hi-en" && (asrSettings.use_groq || asrSettings.tier === "cloud");
+  const steps: (() => void)[] = [
+    () => stage("waiting"),
+    () =>
+      stage("ensuring-models", local ? "Hindi + English is transcribed on this computer" : null),
+    ...[0, 40, 80].map((pct) => () => stage("transcribing", `GPU ${pct}%`)),
+    () => stage("diarizing"),
+    () => {
+      mockLanguages[meetingId] = language;
+      mockRunLanguage = null;
+      stage("done", null, true);
+    },
+  ];
+  mockRerunTimers = steps.map((s, i) => window.setTimeout(s, 100 + i * 1500));
+}
+
 function importStage() {
   mockImportDone = false;
   mockImport = {
@@ -816,6 +844,21 @@ const asrSettings = {
   auto_transcribe: true,
   hardware: mockHardware(),
   gpu_available: true,
+  language: {
+    value: "en",
+    // English, the mixed mode and detection first, then by name (shortened)
+    options: [
+      { value: "en", label: "English" },
+      { value: "hi-en", label: "Hindi + English" },
+      { value: "auto", label: "Detect automatically" },
+      { value: "fr", label: "French" },
+      { value: "de", label: "German" },
+      { value: "mr", label: "Marathi" },
+      { value: "es", label: "Spanish" },
+      { value: "ta", label: "Tamil" },
+      { value: "ur", label: "Urdu" },
+    ],
+  },
   hw: {
     ram_gb: 32,
     cpu_cores: 12,
@@ -990,9 +1033,11 @@ function setAsrSettings(u: {
   use_groq: boolean;
   max_quality: boolean;
   auto_transcribe: boolean;
+  language: string;
   gpu_device: string;
   groq_key: string | null;
 }) {
+  asrSettings.language = { ...asrSettings.language, value: u.language };
   asrSettings.tier = u.tier;
   asrSettings.model_id = u.model_id || null;
   asrSettings.use_groq = u.use_groq;
@@ -3051,7 +3096,16 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
       return mockCancelTranscription(String(args.meetingId));
     case "pipeline_failure":
       return mockPipelineFailures[String(args.meetingId)] ?? null;
+    case "get_meeting_language":
+      // a run under way shows its own
+      if (mockRunLanguage?.meetingId === args.meetingId) return mockRunLanguage?.language;
+      return mockLanguages[String(args.meetingId)] ?? null;
+    case "set_meeting_language":
+      if (mockFlag("fotwMockLanguageFails") === "1") throw new Error("busy");
+      mockLanguages[String(args.meetingId)] = (args.language as string | null) ?? null;
+      return null;
     case "transcribe_meeting":
+      if (args.language) mockRerun(String(args.meetingId), String(args.language));
       // re-enqueued: like the backend's job row, the parked failure is gone
       delete mockPipelineFailures[String(args.meetingId)];
       if (args.meetingId === IMPORT_MEETING_ID && mockImport?.started && !mockImportRunning) {
@@ -3253,7 +3307,13 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
         : { active: false, note_id: null, elapsed_ms: 0 };
     case "get_asr_settings":
       // a copy, like a fresh IPC payload (the UI must not see later mutation)
-      return JSON.parse(JSON.stringify(asrSettings));
+      return JSON.parse(
+        JSON.stringify({
+          ...asrSettings,
+          gpu_expected:
+            asrSettings.hardware.choice !== "cpu" && asrSettings.hardware.devices.length > 0,
+        }),
+      );
     case "retest_gpu":
       Object.assign(asrSettings.hardware, { tests: [], paused: [], fault: null, off: null });
       return null;

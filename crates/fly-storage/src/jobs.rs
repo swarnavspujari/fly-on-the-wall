@@ -21,6 +21,8 @@ pub struct TranscriptionJob {
     pub status: String,
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// Spoken language asked for with this run (`None`: the meeting's own).
+    pub language: Option<String>,
 }
 
 impl Storage {
@@ -28,16 +30,60 @@ impl Storage {
     /// running is left untouched; a done/failed job is reset and re-queued
     /// (the user asked again). Returns whether the job is now (re)queued.
     pub fn enqueue_transcription(&self, meeting_id: &str) -> Result<bool> {
+        self.enqueue_transcription_in(meeting_id, None)
+    }
+
+    /// [`enqueue_transcription`](Self::enqueue_transcription) in a given
+    /// spoken language. It stays with the job (retries and restarts keep it,
+    /// and so does queuing a failed job again without one: that is the same
+    /// request); the meeting takes it only once the new transcript is saved.
+    pub fn enqueue_transcription_in(
+        &self,
+        meeting_id: &str,
+        language: Option<&str>,
+    ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let n = self.conn.execute(
-            "INSERT INTO transcription_jobs (meeting_id, status, attempts, last_error, created_at, updated_at)
-             VALUES (?1, 'queued', 0, NULL, ?2, ?2)
+            "INSERT INTO transcription_jobs (meeting_id, status, attempts, last_error, created_at, updated_at, language)
+             VALUES (?1, 'queued', 0, NULL, ?2, ?2, ?3)
              ON CONFLICT(meeting_id) DO UPDATE
-                SET status = 'queued', attempts = 0, last_error = NULL, updated_at = ?2
+                SET status = 'queued', attempts = 0, last_error = NULL, updated_at = ?2,
+                    language = CASE status WHEN 'failed' THEN COALESCE(?3, language) ELSE ?3 END
                 WHERE status IN ('done', 'failed')",
-            (meeting_id, &now),
+            (meeting_id, &now, language),
         )?;
         Ok(n > 0)
+    }
+
+    /// Change the language of a job that hasn't finished, and say whether it is
+    /// queued or running (`None`: no such job). A running one has read its
+    /// language already; this is what it runs in if it is started again.
+    pub fn set_pending_transcription_language(
+        &self,
+        meeting_id: &str,
+        language: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE transcription_jobs SET language = ?2
+                 WHERE meeting_id = ?1 AND status IN ('queued', 'running')
+                 RETURNING status",
+                (meeting_id, language),
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Drop what a failed run was asked for: the meeting's own choice counts
+    /// from here on.
+    pub fn forget_failed_transcription_language(&self, meeting_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE transcription_jobs SET language = NULL
+             WHERE meeting_id = ?1 AND status = 'failed'",
+            [meeting_id],
+        )?;
+        Ok(())
     }
 
     /// Oldest queued job (FIFO by last state change, so a retried job goes to
@@ -46,7 +92,7 @@ impl Storage {
         Ok(self
             .conn
             .query_row(
-                "SELECT meeting_id, status, attempts, last_error FROM transcription_jobs
+                "SELECT meeting_id, status, attempts, last_error, language FROM transcription_jobs
                  WHERE status = 'queued' ORDER BY updated_at, rowid LIMIT 1",
                 [],
                 row_to_job,
@@ -58,7 +104,7 @@ impl Storage {
         Ok(self
             .conn
             .query_row(
-                "SELECT meeting_id, status, attempts, last_error FROM transcription_jobs
+                "SELECT meeting_id, status, attempts, last_error, language FROM transcription_jobs
                  WHERE meeting_id = ?1",
                 [meeting_id],
                 row_to_job,
@@ -169,6 +215,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptionJob> {
         status: r.get(1)?,
         attempts: r.get(2)?,
         last_error: r.get(3)?,
+        language: r.get(4)?,
     })
 }
 
@@ -187,6 +234,32 @@ mod tests {
         // finished → asking again re-queues
         s.mark_transcription_done("m1").unwrap();
         assert!(s.enqueue_transcription("m1").unwrap());
+    }
+
+    /// The language belongs to one request: it survives retries and a restart,
+    /// and the next request starts without it.
+    #[test]
+    fn a_jobs_language_lasts_as_long_as_the_job() {
+        let (_dir, s) = test_storage();
+        let language = || s.transcription_job("m1").unwrap().unwrap().language;
+        assert!(s.enqueue_transcription_in("m1", Some("hi-en")).unwrap());
+        assert!(!s.enqueue_transcription_in("m1", Some("de")).unwrap());
+        s.mark_transcription_running("m1").unwrap();
+        s.requeue_transcription("m1", 1, "boom").unwrap();
+        s.mark_transcription_running("m1").unwrap();
+        s.reset_running_transcriptions().unwrap();
+        assert_eq!(language().as_deref(), Some("hi-en"));
+        // it gave up, and the user asks again: the same request
+        s.mark_transcription_failed("m1", 3, "boom").unwrap();
+        s.enqueue_transcription("m1").unwrap();
+        assert_eq!(language().as_deref(), Some("hi-en"));
+        s.mark_transcription_failed("m1", 3, "boom").unwrap();
+        s.enqueue_transcription_in("m1", Some("de")).unwrap();
+        assert_eq!(language().as_deref(), Some("de"));
+        s.mark_transcription_done("m1").unwrap();
+        s.enqueue_transcription("m1").unwrap();
+        assert_eq!(language(), None);
+        s.mark_transcription_failed("m1", 3, "boom").unwrap();
     }
 
     #[test]

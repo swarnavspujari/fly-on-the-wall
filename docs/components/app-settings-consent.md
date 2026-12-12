@@ -93,7 +93,7 @@ The app-wide registry. All rows live in the SQLite `settings` table (`crates/fly
 | `asr.use_groq` | app-pipeline | `asr_commands.rs:297`, `pipeline.rs:231` | `asr_commands.rs:349` | no |
 | `asr.max_quality` | app-pipeline | `asr_commands.rs:298`, `pipeline.rs:232` | `asr_commands.rs:355` | no |
 | `asr.auto_transcribe` | app-pipeline | `asr_commands.rs:305` (UI acts on it) | `asr_commands.rs:361` | no |
-| `asr.language` | app-pipeline | `pipeline::run_with` | none in code (inferred: set by hand) | no |
+| `asr.language` | app-pipeline | `pipeline::run_with`, `get_asr_settings` | `set_asr_settings` (`language::save_setting`) | no |
 | `asr.engine` (`pipeline::ENGINE_SETTING_KEY`) | app-pipeline | `pipeline::run_with`; `FLYONTHEWALL_ASR_ENGINE` wins over it | none in the app; the accuracy harness sets it | no (pinned by a test in `pipeline.rs`) |
 | `asr.xtalk_window_ms` (`pipeline::XTALK_WINDOW_SETTING_KEY`) | app-pipeline | `pipeline::run_with` | none in the app; the accuracy harness sets it | no (pinned by a test in `pipeline.rs`) |
 | `asr.gpu_device`, `asr.use_gpu` (`gpu::DEVICE_KEY`, `USE_GPU_KEY`) | app-models-gpu | `gpu::choice` | `set_asr_settings` (`gpu::set_choice`) | no |

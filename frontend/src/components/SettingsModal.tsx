@@ -69,6 +69,8 @@ import {
   type SectionId,
   type SettingsFocus,
 } from "../settingsModel";
+import { LANGUAGE_CHANGED } from "../languageModel";
+import { LanguageHelper, LanguageSelect } from "./LanguageMenu";
 
 interface Props {
   modelProgress: ModelProgress | null;
@@ -545,6 +547,7 @@ export default function SettingsModal({
     setSaveError(null);
     try {
       await api.setAsrSettings(asrUpdateFrom(draft, settings, autoTranscribe, groqKey));
+      window.dispatchEvent(new Event(LANGUAGE_CHANGED));
       setGroqKey("");
       await load();
       return true;
@@ -1518,6 +1521,40 @@ export default function SettingsModal({
                         </>
                       }
                     >
+                      <SettingsRow
+                        title="Spoken language"
+                        helper={
+                          <>
+                            <LanguageHelper
+                              id="settings-language-helper"
+                              value={draft.language}
+                              options={settings.language.options}
+                              settings={{
+                                ...settings,
+                                tier: draft.madeOn === "groq" ? "cloud" : draft.quality,
+                                use_groq: draft.madeOn === "hybrid",
+                                max_quality: draft.maxQuality,
+                                model_id: draft.modelId || null,
+                                gpu_expected: settings.gpu_expected && draft.gpuDevice !== "cpu",
+                              }}
+                            />
+                            <span className="mt-1 block text-text-3">
+                              For new recordings and imports. You can change it on any meeting and
+                              run the transcript again.
+                            </span>
+                          </>
+                        }
+                        control={
+                          <LanguageSelect
+                            aria-label="Spoken language"
+                            aria-describedby="settings-language-helper"
+                            style={{ width: 230, maxWidth: "100%" }}
+                            options={settings.language.options}
+                            value={draft.language}
+                            onChange={(language) => patchDraft({ language })}
+                          />
+                        }
+                      />
                       <SettingsRow
                         title="Quality"
                         helper={

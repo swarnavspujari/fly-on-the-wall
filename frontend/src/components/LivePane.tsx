@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
+import { textLang } from "../languageModel";
+import { HINDI_ENGLISH } from "../settingsModel";
 import type { LiveGap, LiveStatus } from "../types";
 import { Badge } from "./ui";
 import { fmtElapsed } from "./RecordingBar";
@@ -47,10 +49,13 @@ export function bannerText(
 export default function LivePane({
   meetingId,
   audioTrouble = false,
+  language = null,
 }: {
   meetingId: string;
   /** The recording bar is warning about the audio itself. */
   audioTrouble?: boolean;
+  /** What the meeting will be transcribed in, once known. */
+  language?: string | null;
 }) {
   const [segments, setSegments] = useState<LiveSegment[]>([]);
   const [gaps, setGaps] = useState<LiveGap[]>([]);
@@ -152,6 +157,11 @@ export default function LivePane({
             </div>
           )}
           <div>{banner.text}</div>
+          {language === HINDI_ENGLISH && !stopped && status?.state !== "unavailable" && (
+            <div className="mt-0.5 font-normal">
+              Live captions get much of the Hindi wrong. The full transcript uses a better model.
+            </div>
+          )}
         </div>
         {status?.state !== "off" && (
           <Badge tone="primary" uppercase>
@@ -213,6 +223,7 @@ export default function LivePane({
                 </div>
                 <div
                   className="rounded-xl border px-3 py-1.5 text-[13.5px] leading-normal"
+                  lang={textLang(s.text)}
                   style={{
                     borderColor: "var(--line)",
                     color: "var(--text)",

@@ -16,6 +16,7 @@ import type {
   Template,
   Transcript,
 } from "../types";
+import { languageChoice } from "../languageModel";
 import {
   AudioWaveform,
   Calendar,
@@ -52,6 +53,7 @@ import DateTimePicker from "./DateTimePicker";
 import ImportQueue from "./ImportQueue";
 import NotesEditor from "./NotesEditor";
 import TranscriptPanel from "./TranscriptPanel";
+import { LANGUAGE_NOT_SAVED, LanguageChip, RerunDialog, useMeetingLanguage } from "./LanguageMenu";
 import LivePane from "./LivePane";
 import EnhancedDoc, { EnhanceNotices } from "./EnhancedDoc";
 import { AskComposer, AskSheet, OPEN_ASK_EVENT, useAskChat, useWideWindow } from "./AskPanel";
@@ -102,6 +104,10 @@ interface Props {
   onStartScreen: (target: CaptureTarget) => void;
   onStopScreen: () => void;
   onTranscribe: () => void;
+  /** Transcribe the open meeting in this language; a run under way starts over. */
+  onTranscribeIn?: (language: string) => void;
+  /** Show a failure in the app's error notice. */
+  onError?: (message: string) => void;
   /** Start transcribing the staged import in the queue's order (file ids). */
   onImportTranscribe: (order: string[]) => void;
   /** Stop the staged import's running transcription (queue back to idle). */
@@ -685,11 +691,13 @@ function MetaRow({
   onRemoveAttachment,
   privacy,
   onToggleKeepLocal,
+  languageChip,
 }: {
   note: Note;
   meeting: Meeting | null;
   privacy: MeetingPrivacy | null;
   onToggleKeepLocal: () => void;
+  languageChip: ReactNode;
   hasTranscript: boolean;
   folders: Folder[];
   templates: Template[];
@@ -755,6 +763,8 @@ function MetaRow({
           }}
         />
       )}
+
+      {languageChip}
 
       {/* template chip — a styled native select */}
       <span
@@ -1054,6 +1064,8 @@ export default function Editor({
   onStartScreen,
   onStopScreen,
   onTranscribe,
+  onTranscribeIn,
+  onError,
   onImportTranscribe,
   onImportCancel,
   onInstallEngine,
@@ -1145,6 +1157,37 @@ export default function Editor({
       .catch(() => setPrivacy(before));
   };
   const audioDeleted = !!privacy?.audio_deleted_at;
+
+  // Spoken language of the shown meeting. Read again when its transcript
+  // changes or a run starts or ends: a run shows its own, and sets it.
+  const running = pipeStage != null;
+  const language = useMeetingLanguage(meeting?.id ?? null, transcript, running);
+  // Recording into a note that has one keeps its earlier transcript on screen:
+  // only this meeting's own counts.
+  const transcribed =
+    transcript != null &&
+    transcript.meeting_id === meeting?.id &&
+    !(recStatus.active && recStatus.meeting_id === meeting.id);
+  const choice = languageChoice({
+    hasTranscript: transcribed,
+    stage: pipeStage,
+    audioDeleted,
+  });
+  // The re-run dialog, for the meeting it was opened on.
+  const [rerun, setRerun] = useState<{ meetingId: string; language: string } | null>(null);
+  const askRerun = (value?: string) => {
+    if (!meeting || !language) return;
+    const initial = value ?? language.saved ?? language.info.fallback;
+    setRerun({ meetingId: meeting.id, language: initial });
+  };
+  const pickLanguage = (value: string) => {
+    if (!language) return;
+    if (choice === "save") {
+      void language.save(value).catch(() => onError?.(LANGUAGE_NOT_SAVED));
+    } else {
+      askRerun(value);
+    }
+  };
 
   const enhanced = note.blocks.length > 0;
   const isRecordingThisNote = recStatus.active && recStatus.note_id === note.id;
@@ -1617,6 +1660,19 @@ export default function Editor({
               onRemoveAttachment={(id) => void removeAttachment(id)}
               privacy={privacy}
               onToggleKeepLocal={toggleKeepLocal}
+              languageChip={
+                language &&
+                !pendingImport && (
+                  <LanguageChip
+                    className={CHIP}
+                    info={language.info}
+                    saved={language.saved}
+                    hasTranscript={transcribed}
+                    choice={choice}
+                    onPick={pickLanguage}
+                  />
+                )
+              }
             />
           </div>
         </div>
@@ -1647,6 +1703,7 @@ export default function Editor({
                 onRetry={onTranscribe}
                 onCancel={onImportCancel}
                 onFilesChange={followImportTitle}
+                onError={onError}
               />
             )}
 
@@ -1656,6 +1713,7 @@ export default function Editor({
               <div style={{ display: showTranscript ? "block" : "none" }}>
                 <LivePane
                   meetingId={recStatus.meeting_id}
+                  language={language && (language.saved ?? language.info.fallback)}
                   audioTrouble={audioInTrouble(recStatus.warnings)}
                 />
               </div>
@@ -1725,6 +1783,7 @@ export default function Editor({
                   engineInstalling={engineInstalling}
                   highlightIds={highlightIds}
                   onTranscribe={onTranscribe}
+                  onRerun={() => askRerun()}
                   onInstallEngine={onInstallEngine}
                   onOpenSettings={onOpenSettings}
                   onRelabel={onRelabel}
@@ -1828,6 +1887,20 @@ export default function Editor({
             onShowInserted={() => setView("enhanced")}
           />
         </div>
+      )}
+
+      {rerun && language && rerun.meetingId === meeting?.id && (
+        <RerunDialog
+          info={language.info}
+          initial={rerun.language}
+          restart={choice === "restart"}
+          replacesTranscript={transcribed}
+          onClose={() => setRerun(null)}
+          onConfirm={(value) => {
+            setRerun(null);
+            onTranscribeIn?.(value);
+          }}
+        />
       )}
 
       {lightboxAtt && (

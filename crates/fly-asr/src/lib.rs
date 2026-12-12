@@ -11,6 +11,7 @@
 pub mod batch;
 pub mod checkpoint;
 pub mod groq;
+pub mod language;
 pub mod parakeet;
 pub mod retry;
 pub mod vulkan;
@@ -79,6 +80,7 @@ impl Drop for TempFile {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscribeOptions {
     /// BCP-47-ish language hint ("en", "de"); `None` = auto-detect.
+    /// [`language::HINDI_ENGLISH`] is understood by the whisper.cpp engine only.
     pub language: Option<String>,
     /// Initial prompt / vocabulary hint passed to the engine when supported.
     pub prompt: Option<String>,

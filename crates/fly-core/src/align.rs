@@ -75,12 +75,12 @@ pub fn align_words_to_speakers(
 /// far a majority vote can smear a genuine mid-run speaker switch.
 const SENTENCE_MAX_WORDS: usize = 30;
 
-/// Does this word close a sentence? Terminal punctuation, allowing for a
-/// trailing quote/bracket.
+/// Does this word close a sentence? Terminal punctuation (Hindi's full stop
+/// included), allowing for a trailing quote/bracket.
 fn ends_sentence(text: &str) -> bool {
     text.trim_end()
         .trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}'])
-        .ends_with(['.', '?', '!', '\u{2026}'])
+        .ends_with(['.', '?', '!', '\u{2026}', '\u{0964}'])
 }
 
 /// Sentence-granularity variant of `align_words_to_speakers`: words are

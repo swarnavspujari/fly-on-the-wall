@@ -128,6 +128,8 @@ pub enum ChunkOutcome {
 pub struct LiveCaptioner {
     cursors: [ChannelCursor; 2],
     tmp_dir: PathBuf,
+    /// Spoken language of the next chunk (`None`: detect it).
+    pub language: Option<String>,
 }
 
 impl LiveCaptioner {
@@ -151,6 +153,7 @@ impl LiveCaptioner {
                 },
             ],
             tmp_dir,
+            language: None,
         }
     }
 
@@ -201,7 +204,7 @@ impl LiveCaptioner {
                     continue;
                 }
                 let opts = fly_asr::TranscribeOptions {
-                    language: None,
+                    language: self.language.clone(),
                     prompt: (!cur.prompt_tail.is_empty()).then(|| cur.prompt_tail.clone()),
                     ..Default::default()
                 };
@@ -459,6 +462,10 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
         if stop.load(Ordering::Relaxed) {
             break;
         }
+
+        // every time: the choice can change while recording
+        captioner.language =
+            crate::language::for_captions(&state.storage.lock().unwrap(), &meeting_id);
 
         // A chunk can take long when the machine is full, which is exactly
         // when captions must get out of the way: keep looking meanwhile, and

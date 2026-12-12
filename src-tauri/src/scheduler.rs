@@ -75,17 +75,29 @@ pub enum Tick {
 /// Queue a meeting for transcription (idempotent) and surface it as
 /// "waiting" right away. The worker picks it up when no recording is active.
 pub fn enqueue(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> Result<(), String> {
+    enqueue_in(state, on_stage, meeting_id, None)
+}
+
+/// [`enqueue`] in a given spoken language. The meeting takes it only once the
+/// new transcript is saved.
+pub fn enqueue_in(
+    state: &AppState,
+    on_stage: StageSink<'_>,
+    meeting_id: &str,
+    language: Option<&str>,
+) -> Result<(), String> {
     let queued = state
         .storage
         .lock()
         .unwrap()
-        .enqueue_transcription(meeting_id)
+        .enqueue_transcription_in(meeting_id, language)
         .map_err(|e| e.to_string())?;
     if queued {
         // A new job: a cancel left over from an earlier run of this meeting
         // must not stop it. (Only here: a retry of the same job keeps a
         // pending cancel, see `tick`.)
         state.cancel_requests.lock().unwrap().remove(meeting_id);
+        state.restart_requests.lock().unwrap().remove(meeting_id);
         // The earlier run's AI pass, if it hasn't started, would work on a
         // transcript this run replaces; this run queues its own when done.
         if state.ai_queue.remove_pending(meeting_id) {
@@ -100,6 +112,68 @@ pub fn enqueue(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> R
     }
     state.jobs_notify.notify_one();
     Ok(())
+}
+
+/// Transcribe in another spoken language, whatever the meeting's run is doing:
+/// a waiting job just takes the language, a running one is stopped at its next
+/// batch and starts over (the worker sees to that, see `handle_tick`), and
+/// otherwise the meeting is queued as usual.
+pub fn restart_in(
+    state: &AppState,
+    on_stage: StageSink<'_>,
+    meeting_id: &str,
+    language: &str,
+) -> Result<(), String> {
+    let status = {
+        let storage = state.storage.lock().unwrap();
+        let status = storage
+            .set_pending_transcription_language(meeting_id, language)
+            .map_err(|e| e.to_string())?;
+        if status.as_deref() == Some(fly_storage::JOB_RUNNING) {
+            // Under the storage lock, which the worker takes to mark a run
+            // finished: it can't end without seeing this.
+            state
+                .restart_requests
+                .lock()
+                .unwrap()
+                .insert(meeting_id.to_string(), language.to_string());
+            state
+                .cancel_requests
+                .lock()
+                .unwrap()
+                .insert(meeting_id.to_string());
+        }
+        status
+    };
+    match status {
+        Some(_) => Ok(()),
+        None => enqueue_in(state, on_stage, meeting_id, Some(language)),
+    }
+}
+
+/// Queue a meeting again if its run was ended by [`restart_in`].
+fn restart_if_asked(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> bool {
+    let language = state.restart_requests.lock().unwrap().remove(meeting_id);
+    let Some(language) = language else {
+        return false;
+    };
+    // the note was deleted meanwhile: there is nothing to start over
+    if state
+        .storage
+        .lock()
+        .unwrap()
+        .get_meeting(meeting_id)
+        .is_err()
+    {
+        return false;
+    }
+    match enqueue_in(state, on_stage, meeting_id, Some(&language)) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(meeting_id, error = %e, "could not start the transcription over");
+            false
+        }
+    }
 }
 
 /// True for failures that retrying the identical job can never fix:
@@ -274,6 +348,11 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 /// most the retry back-off or one idle poll: a finished transcription only
 /// QUEUES its AI pass, so the next job starts at once.
 async fn handle_tick(state: &AppState, on_stage: StageSink<'_>, tick: Tick) {
+    if let Tick::Completed(id) | Tick::Cancelled(id) = &tick {
+        if restart_if_asked(state, on_stage, id) {
+            return;
+        }
+    }
     match tick {
         Tick::Completed(meeting_id) => {
             queue_ai_pass(state, on_stage, &meeting_id, AiJobKind::AfterTranscription)
@@ -785,6 +864,7 @@ pub fn last_failure(state: &AppState, meeting_id: &str) -> Option<String> {
 /// nothing runs on a meeting that is being deleted or cancelled. A pass
 /// already running carries on, as it always did.
 pub fn cancel(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> Result<bool, String> {
+    state.restart_requests.lock().unwrap().remove(meeting_id);
     if state.ai_queue.remove_pending(meeting_id) {
         persist_ai_queue(state);
     }
@@ -1299,6 +1379,98 @@ mod tests {
             .unwrap()
             .set_setting("llm.provider", "anthropic")
             .unwrap();
+    }
+
+    /// A waiting job takes the new language where it is in the queue, and the
+    /// meeting keeps its own until a transcript is saved.
+    #[test]
+    fn a_waiting_job_changes_language_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (events, sink) = collecting();
+        let m = real_meeting(&state);
+        restart_in(&state, &sink, &m, "de").unwrap();
+        restart_in(&state, &sink, &m, "hi-en").unwrap();
+        let storage = state.storage.lock().unwrap();
+        let job = storage.next_transcription_job().unwrap().unwrap();
+        assert_eq!(job.language.as_deref(), Some("hi-en"));
+        assert_eq!(storage.meeting_language(&m).unwrap(), None);
+        assert_eq!(events.lock().unwrap().len(), 1, "queued once");
+        assert!(state.cancel_requests.lock().unwrap().is_empty());
+    }
+
+    /// A running job is asked to stop, and when it has (or had finished
+    /// already) the meeting is queued in the new language: no "cancelled" for
+    /// the app to react to, and no AI pass over a transcript on its way out.
+    #[test]
+    fn a_running_job_starts_over_in_the_new_language() {
+        for finished in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let (events, sink) = collecting();
+            let m = real_meeting(&state);
+            {
+                let storage = state.storage.lock().unwrap();
+                storage.enqueue_transcription(&m).unwrap();
+                storage.mark_transcription_running(&m).unwrap();
+            }
+            restart_in(&state, &sink, &m, "hi-en").unwrap();
+            assert!(state.cancel_requests.lock().unwrap().contains(&m));
+            let ended = {
+                let storage = state.storage.lock().unwrap();
+                if finished {
+                    storage.mark_transcription_done(&m).unwrap();
+                    Tick::Completed(m.clone())
+                } else {
+                    storage.delete_transcription_job(&m).unwrap();
+                    Tick::Cancelled(m.clone())
+                }
+            };
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(handle_tick(&state, &sink, ended));
+            let job = state.storage.lock().unwrap().next_transcription_job();
+            assert_eq!(job.unwrap().unwrap().language.as_deref(), Some("hi-en"));
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![(m.clone(), WAITING_STAGE.to_string())]
+            );
+            assert!(!state.ai_queue.is_pending(&m));
+            assert!(!state.cancel_requests.lock().unwrap().contains(&m));
+        }
+    }
+
+    /// A restart nothing came of must not start a later run over.
+    #[test]
+    fn a_new_job_drops_a_stale_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (_, sink) = collecting();
+        let m = real_meeting(&state);
+        let restarts = &state.restart_requests;
+        restarts.lock().unwrap().insert(m.clone(), "de".into());
+        enqueue(&state, &sink, &m).unwrap();
+        assert!(restarts.lock().unwrap().is_empty());
+    }
+
+    /// Cancel (a deleted note's, above all) wins over an earlier restart.
+    #[test]
+    fn a_cancel_drops_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (events, sink) = collecting();
+        let m = real_meeting(&state);
+        {
+            let storage = state.storage.lock().unwrap();
+            storage.enqueue_transcription(&m).unwrap();
+            storage.mark_transcription_running(&m).unwrap();
+        }
+        restart_in(&state, &sink, &m, "de").unwrap();
+        cancel(&state, &sink, &m).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(handle_tick(&state, &sink, Tick::Cancelled(m.clone())));
+        let job = state.storage.lock().unwrap().next_transcription_job();
+        assert!(job.unwrap().is_none());
+        assert!(events.lock().unwrap().iter().all(|(_, s)| s == "cancelled"));
     }
 
     /// The incident: a model that ran for ten minutes held the next

@@ -207,6 +207,30 @@ fn get(storage: &Storage, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Whether the next local transcription should run on a graphics card, as far
+/// as is known. For wording only ("this is slow").
+pub fn expected(storage: &Storage) -> bool {
+    if !enabled(storage) {
+        return false;
+    }
+    if cfg!(windows) {
+        let hw = hardware(storage);
+        let left_out = |d: &GpuDevice| {
+            let mut tests = hw.tests.iter().filter(|t| t.device_id == d.id).peekable();
+            hw.paused.iter().any(|p| p.device_id == d.id)
+                || (tests.peek().is_some() && tests.all(|t| !t.gpu_wins))
+        };
+        // not listed yet: no reason to warn
+        return hw.off.is_none()
+            && (hw.detection != "ready" || hw.devices.iter().any(|d| !left_out(d)));
+    }
+    #[cfg(target_os = "macos")]
+    let usable = is_apple_silicon();
+    #[cfg(not(target_os = "macos"))]
+    let usable = false;
+    usable && !stored(storage).is_some_and(|b| b.verdict == "cpu")
+}
+
 fn set(storage: &Storage, key: &str, value: &str) -> Result<(), String> {
     storage.set_setting(key, value).map_err(|e| e.to_string())
 }

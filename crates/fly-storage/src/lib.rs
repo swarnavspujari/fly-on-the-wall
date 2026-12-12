@@ -189,8 +189,10 @@ const EXPECTED_COLUMNS: &[(&str, &[(&str, &str)])] = &[
             ("keep_local", "INTEGER NOT NULL DEFAULT 0"),
             ("participants_notified", "INTEGER NOT NULL DEFAULT 0"),
             ("audio_deleted_at", "TEXT"),
+            ("language", "TEXT"),
         ],
     ),
+    ("transcription_jobs", &[("language", "TEXT")]),
     (
         "templates",
         &[
@@ -617,7 +619,10 @@ impl Storage {
                 -- when retention deleted the audio (transcript/notes kept)
                 keep_local            INTEGER NOT NULL DEFAULT 0,
                 participants_notified INTEGER NOT NULL DEFAULT 0,
-                audio_deleted_at      TEXT
+                audio_deleted_at      TEXT,
+                -- spoken language chosen for (or used by) this meeting;
+                -- NULL follows the default in Settings
+                language              TEXT
             );
 
             CREATE TABLE IF NOT EXISTS transcripts (
@@ -654,7 +659,10 @@ impl Storage {
                 attempts   INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                -- spoken language asked for with this run; it becomes the
+                -- meeting's once the transcript is saved. NULL: the meeting's
+                language   TEXT
             );
 
             -- Extracted meeting items (see items.rs): one row per typed fact
@@ -825,6 +833,33 @@ mod tests {
             .unwrap();
         let err = Storage::open_existing(dir.path()).err().unwrap();
         assert!(err.to_string().contains("transcripts"), "{err}");
+    }
+
+    /// A library from before meetings had a language: the columns arrive on
+    /// the next open, empty, and the rows keep what they had.
+    #[test]
+    fn language_columns_are_added_to_an_older_library() {
+        let (dir, s) = test_storage();
+        let note = s.create_note("Standup", None).unwrap();
+        let m = s.create_meeting("Standup", &note.id, &[]).unwrap();
+        s.enqueue_transcription(&m.id).unwrap();
+        drop(s);
+        Connection::open(dir.path().join(Storage::DB_FILE))
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE meetings DROP COLUMN language;
+                 ALTER TABLE transcription_jobs DROP COLUMN language;",
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let s = Storage::open(dir.path()).unwrap();
+            assert_eq!(s.meeting_language(&m.id).unwrap(), None);
+            let job = s.next_transcription_job().unwrap().unwrap();
+            assert_eq!((job.meeting_id, job.language), (m.id.clone(), None));
+        }
+        let s = Storage::open(dir.path()).unwrap();
+        s.set_meeting_language(&m.id, Some("hi-en")).unwrap();
+        assert_eq!(s.meeting_language(&m.id).unwrap().unwrap(), "hi-en");
     }
 
     #[test]

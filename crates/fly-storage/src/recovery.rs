@@ -98,6 +98,9 @@ pub struct RecordingManifest {
     /// "Keep local" for each folder in `folder_path`, same order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_keep_local: Option<Vec<bool>>,
+    /// The meeting's spoken language. Absent = it follows the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl RecordingManifest {
@@ -344,6 +347,7 @@ impl Storage {
                 .ok()
                 .map(|p| p.keep_local),
             folder_keep_local: None,
+            language: self.meeting_language(&meeting.id).ok().flatten(),
         };
         if let Ok(note) = self.get_note(&meeting.note_id) {
             manifest.title = Some(note.title);
@@ -451,6 +455,7 @@ fn backfill_manifest(
         folder_path,
         keep_local,
         folder_keep_local,
+        language: cur.language.clone().or(from_db.language),
         ..cur.clone()
     };
     (next != cur).then_some(next)
@@ -653,8 +658,8 @@ impl Storage {
         // as kept local; the user can turn it off.
         let own_keep_local = manifest.keep_local.unwrap_or(true);
         self.conn.execute(
-            "INSERT INTO meetings (id, title, note_id, attendees_json, attendees_confirmed, started_at, ended_at, recording_json, keep_local)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO meetings (id, title, note_id, attendees_json, attendees_confirmed, started_at, ended_at, recording_json, keep_local, language)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             (
                 &manifest.meeting_id,
                 &title,
@@ -665,6 +670,7 @@ impl Storage {
                 manifest.ended_at.to_rfc3339(),
                 serde_json::to_string(&manifest.recording)?,
                 own_keep_local as i64,
+                &manifest.language,
             ),
         )?;
         self.conn.execute(
@@ -838,6 +844,7 @@ impl Storage {
             folder_path: None,
             keep_local: None,
             folder_keep_local: None,
+            language: self.meeting_language(meeting_id).ok().flatten(),
         };
         let Some(dir) = crate::contained_recordings_dir(&self.data_dir, &rel) else {
             return Err(crate::StorageError::Invalid(
@@ -916,6 +923,7 @@ mod tests {
             folder_path: None,
             keep_local: None,
             folder_keep_local: None,
+            language: None,
         };
         write_recording_manifest(&dir, &manifest).unwrap();
         let transcript = Transcript {
@@ -1197,6 +1205,7 @@ mod tests {
             folder_path: None,
             keep_local: Some(false),
             folder_keep_local: None,
+            language: None,
         }
     }
 
@@ -1360,6 +1369,43 @@ mod tests {
 
         let again = s.self_heal_recordings().unwrap();
         assert!(again.refreshed.is_empty(), "backfill must be idempotent");
+    }
+
+    /// A meeting's language travels with its folder; a manifest from before
+    /// it existed leaves the meeting following the default.
+    #[test]
+    fn language_survives_a_move_to_another_computer() {
+        let (tmp, s) = test_storage();
+        let made = |title: &str| {
+            let note = s.create_note(title, None).unwrap();
+            let m = s.create_meeting(title, &note.id, &[]).unwrap();
+            let dir = s.allocate_meeting_dir(title, m.started_at).unwrap();
+            let folder = dir.file_name().unwrap().to_string_lossy().into_owned();
+            std::fs::write(dir.join("recording.mixed.wav"), b"RIFF").unwrap();
+            let rec = rec(&folder);
+            s.stash_recording_manifest(&m.id, &note.id, &rec).unwrap();
+            s.end_meeting(&m.id, &rec).unwrap();
+            (m.id, dir)
+        };
+        let (mixed, dir) = made("Mixed");
+        let (older, older_dir) = made("Older");
+        let on_disk = |dir: &Path| std::fs::read_to_string(dir.join(RECORDING_MANIFEST)).unwrap();
+        s.set_meeting_language(&mixed, Some("hi-en")).unwrap();
+        assert!(on_disk(&dir).contains(r#""language": "hi-en""#));
+        // nothing chosen: the manifest is what earlier builds wrote
+        assert!(!on_disk(&older_dir).contains("language"));
+
+        let (tmp2, s2) = test_storage();
+        copy_dir(
+            &tmp.path().join("recordings"),
+            &tmp2.path().join("recordings"),
+        );
+        assert_eq!(s2.self_heal_recordings().unwrap().resurrected.len(), 2);
+        assert_eq!(
+            s2.meeting_language(&mixed).unwrap().as_deref(),
+            Some("hi-en")
+        );
+        assert_eq!(s2.meeting_language(&older).unwrap(), None);
     }
 
     /// A copied-in manifest whose note or meeting id isn't a plain id is

@@ -11,6 +11,7 @@ use std::time::Duration;
 use fly_audio::vad::SpeechSpan;
 use fly_core::Word;
 
+use crate::language::HINDI_ENGLISH;
 use crate::{AsrError, RawTranscript, Result, TranscribeOptions, TranscriptionEngine};
 
 /// Batches are boosted so their peak reaches this (never attenuated) —
@@ -64,6 +65,20 @@ impl TranscriptionEngine for WhisperCppEngine {
         on_progress: crate::TranscribeProgressFn<'_>,
         cancel: crate::CancelFn<'_>,
     ) -> Result<RawTranscript> {
+        if opts.language.as_deref() == Some(HINDI_ENGLISH) {
+            return crate::batch::transcribe_in_pieces(
+                self.id(),
+                &self.model,
+                wav_path,
+                opts,
+                self.resume,
+                HINDI_ENGLISH_PLAN,
+                on_progress,
+                cancel,
+                |pieces, rate| async move { self.run_hindi_english(&pieces, rate).await },
+            )
+            .await;
+        }
         crate::batch::transcribe_batched(
             self.id(),
             &self.model,
@@ -73,64 +88,221 @@ impl TranscriptionEngine for WhisperCppEngine {
             None,
             on_progress,
             cancel,
-            |chunk, rate| async move { self.run_whisper_cli(&chunk, rate, opts).await },
+            |chunk, rate| async move {
+                let decode = Decode {
+                    language: opts.language.as_deref().unwrap_or("auto"),
+                    max_context: opts.max_context,
+                    prompt: opts.prompt.as_deref(),
+                    ..Default::default()
+                };
+                let mut raw = self.run_whisper_cli(&[&chunk], rate, &decode).await?;
+                Ok(raw.remove(0))
+            },
         )
         .await
     }
 }
 
+/// Given to whisper with the Hindi pieces of a [`crate::language::HINDI_ENGLISH`]
+/// recording: "Hello, in today's meeting we'll discuss the project's status
+/// and next steps", in Devanagari with the English words in Latin script, so
+/// that is how it goes on. Never with the English ones: in their quiet parts
+/// whisper goes on in Hindi nobody spoke.
+///
+/// A prompt needs some context allowance (`-mc 0` discards it). It fits in 48
+/// tokens (224 gave the same words), which leaves a bad window little room to
+/// spread to the next.
+/// A change here changes the words: change [`HINDI_ENGLISH_PLAN`] (part of the
+/// checkpoint key) with it.
+const HINDI_ENGLISH_PROMPT: &str =
+    "नमस्ते, आज की meeting में हम project का status और next steps discuss करेंगे।";
+const HINDI_ENGLISH_MAX_CONTEXT: i32 = 48;
+const HINDI_ENGLISH_PLAN: &str = "1";
+
+/// How one whisper-cli run decodes.
+#[derive(Default)]
+struct Decode<'a> {
+    language: &'a str,
+    /// Only find out the language; no words.
+    detect_only: bool,
+    max_context: Option<i32>,
+    prompt: Option<&'a str>,
+    /// Put the prompt before every 30 s window, not just the first, and hand
+    /// it over as it is (see [`response_file`]).
+    carry_prompt: bool,
+}
+
+/// whisper-cli's arguments: each of `wavs` is written to the output file at
+/// the same place in `outs`.
+fn cli_args(
+    model: &Path,
+    wavs: &[PathBuf],
+    outs: &[PathBuf],
+    threads: usize,
+    decode: &Decode<'_>,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["-m".into(), model.into()];
+    for wav in wavs {
+        args.extend(["-f".into(), wav.into()]);
+    }
+    args.push("-oj".into());
+    for out in outs {
+        args.extend(["-of".into(), out.into()]);
+    }
+    // one word per JSON entry — the aligner needs word timestamps
+    args.extend(["-ml", "1", "-sow", "-t"].map(Into::into));
+    args.push(threads.max(1).to_string().into());
+    args.extend(["-l".into(), decode.language.into()]);
+    if decode.detect_only {
+        args.push("-dl".into());
+    }
+    if let Some(max_context) = decode.max_context {
+        // 0 disables cross-window text carryover, the fuel that lets one
+        // hallucinated window poison the rest of a recording
+        args.extend(["-mc".into(), max_context.to_string().into()]);
+    }
+    if decode.carry_prompt {
+        args.push("--carry-initial-prompt".into());
+    }
+    if let Some(prompt) = decode.prompt {
+        args.extend(["--prompt".into(), prompt.into()]);
+    }
+    args
+}
+
+/// whisper-cli reads its command line through the Windows code page, which
+/// turns a Hindi prompt into question marks, but takes the same arguments as
+/// bytes from a file, one a line (`whisper-cli @file`). `None` where argv is
+/// UTF-8 anyway, and for every other run: their command line stays as it was.
+fn response_file(args: &[std::ffi::OsString], decode: &Decode<'_>) -> Option<String> {
+    (cfg!(windows) && decode.carry_prompt).then(|| {
+        args.iter()
+            .map(|a| format!("{}\n", a.to_string_lossy()))
+            .collect()
+    })
+}
+
+/// Which of the two a piece of a Hindi + English recording is, by the language
+/// whisper detected. Hindi is often taken for Urdu, the same language to the
+/// ear, or for one of its neighbours. Anything else is a short or quiet piece
+/// it can't place, and English: that run invents the least on such audio.
+fn is_hindi(detected: Option<&str>) -> bool {
+    const HINDI_OR_NEAR: &[&str] = &["hi", "ur", "ne", "mr", "pa", "gu", "bn", "sd", "sa", "as"];
+    detected.is_some_and(|l| HINDI_OR_NEAR.contains(&l))
+}
+
 impl WhisperCppEngine {
-    /// One whisper-cli invocation over prepared samples; returns parsed words
-    /// with timestamps relative to the given samples.
+    /// Decode the pieces of one batch of a recording that mixes Hindi and
+    /// English: find out which language each piece is in, then decode the
+    /// English ones exactly as an English recording, and the Hindi ones as
+    /// Hindi with a prompt.
+    async fn run_hindi_english(
+        &self,
+        pieces: &[Vec<f32>],
+        rate: u32,
+    ) -> Result<Vec<RawTranscript>> {
+        let all: Vec<&[f32]> = pieces.iter().map(Vec::as_slice).collect();
+        let detect = Decode {
+            language: "auto",
+            detect_only: true,
+            ..Default::default()
+        };
+        let mut results = self.run_whisper_cli(&all, rate, &detect).await?;
+        let (hindi, english): (Vec<usize>, Vec<usize>) =
+            (0..all.len()).partition(|&i| is_hindi(results[i].language.as_deref()));
+        tracing::debug!(
+            hindi = hindi.len(),
+            english = english.len(),
+            "language of each piece"
+        );
+        let as_english = Decode {
+            language: "en",
+            max_context: Some(0),
+            ..Default::default()
+        };
+        let as_hindi = Decode {
+            language: "hi",
+            max_context: Some(HINDI_ENGLISH_MAX_CONTEXT),
+            prompt: Some(HINDI_ENGLISH_PROMPT),
+            carry_prompt: true,
+            ..Default::default()
+        };
+        for (which, decode) in [(english, as_english), (hindi, as_hindi)] {
+            if which.is_empty() {
+                continue;
+            }
+            let chunks: Vec<&[f32]> = which.iter().map(|&i| all[i]).collect();
+            let decoded = self.run_whisper_cli(&chunks, rate, &decode).await?;
+            for (i, raw) in which.into_iter().zip(decoded) {
+                results[i] = raw;
+            }
+        }
+        for raw in &mut results {
+            raw.language = Some(HINDI_ENGLISH.into());
+        }
+        Ok(results)
+    }
+
+    /// One whisper-cli invocation over prepared samples, one file for each of
+    /// `pieces`; returns their parsed words, with timestamps relative to the
+    /// given samples.
     async fn run_whisper_cli(
         &self,
-        samples: &[f32],
+        pieces: &[&[f32]],
         rate: u32,
-        opts: &TranscribeOptions,
-    ) -> Result<RawTranscript> {
-        let out_base =
-            std::env::temp_dir().join(format!("flyonthewall-whisper-{}", uuid::Uuid::new_v4()));
-        let wav_path = PathBuf::from(format!("{}.wav", out_base.display()));
-        let _wav = crate::TempFile(wav_path.clone());
-        fly_audio::mix::write_wav_mono_16(&wav_path, samples, rate)
-            .map_err(|e| AsrError::Engine(format!("write chunk wav: {e}")))?;
+        decode: &Decode<'_>,
+    ) -> Result<Vec<RawTranscript>> {
+        let mut outs = Vec::new();
+        let mut wavs = Vec::new();
+        for _ in pieces {
+            let out =
+                std::env::temp_dir().join(format!("flyonthewall-whisper-{}", uuid::Uuid::new_v4()));
+            wavs.push(PathBuf::from(format!("{}.wav", out.display())));
+            outs.push(out);
+        }
+        let jsons: Vec<PathBuf> = outs
+            .iter()
+            .map(|out| PathBuf::from(format!("{}.json", out.display())))
+            .collect();
+        let args_file = std::env::temp_dir().join(format!(
+            "flyonthewall-whisper-{}.args",
+            uuid::Uuid::new_v4()
+        ));
+        let temp = wavs.iter().chain(&jsons).chain([&args_file]);
+        let _temp: Vec<_> = temp.cloned().map(crate::TempFile).collect();
+        for (wav, samples) in wavs.iter().zip(pieces) {
+            fly_audio::mix::write_wav_mono_16(wav, samples, rate)
+                .map_err(|e| AsrError::Engine(format!("write chunk wav: {e}")))?;
+        }
 
         // whisper-cli reads argv through the ANSI code page on Windows: a
         // non-ASCII profile folder must reach it as short/relative ASCII.
-        let sp =
-            fly_sidecar::prepare(&[&self.model, &wav_path, &out_base]).map_err(AsrError::Engine)?;
+        let paths: Vec<&Path> = std::iter::once(&self.model)
+            .chain(&wavs)
+            .chain(&outs)
+            .chain([&args_file])
+            .map(PathBuf::as_path)
+            .collect();
+        let sp = fly_sidecar::prepare(&paths).map_err(AsrError::Engine)?;
+        let (wav_args, rest) = sp.args[1..].split_at(wavs.len());
+        let (out_args, args_file_arg) = rest.split_at(outs.len());
         let mut cmd = tokio::process::Command::new(&self.exe);
         if let Some(dir) = &sp.current_dir {
             cmd.current_dir(dir);
         }
-        cmd.arg("-m")
-            .arg(&sp.args[0])
-            .arg("-f")
-            .arg(&sp.args[1])
-            .arg("-oj")
-            .arg("-of")
-            .arg(&sp.args[2])
-            // one word per JSON entry — the aligner needs word timestamps
-            .arg("-ml")
-            .arg("1")
-            .arg("-sow")
-            .arg("-t")
-            .arg(self.threads.max(1).to_string())
-            .arg("-l")
-            .arg(opts.language.as_deref().unwrap_or("auto"));
-        if let Some(max_context) = opts.max_context {
-            // 0 disables cross-window text carryover, the fuel that lets one
-            // hallucinated window poison the rest of a recording
-            cmd.arg("-mc").arg(max_context.to_string());
-        }
-        if let Some(prompt) = &opts.prompt {
-            cmd.arg("--prompt").arg(prompt);
-        }
+        let mut args = cli_args(&sp.args[0], wav_args, out_args, self.threads, decode);
         if self.force_cpu {
-            cmd.arg("-ng");
+            args.push("-ng".into());
         }
         if let Some(device) = &self.device {
-            crate::vulkan::select(&mut cmd, device);
+            crate::vulkan::select(&mut cmd, &mut args, device);
+        }
+        // last: a response file only counts as the one argument there is
+        if let Some(lines) = response_file(&args, decode) {
+            std::fs::write(&args_file, lines)?;
+            cmd.arg(format!("@{}", args_file_arg[0].display()));
+        } else {
+            cmd.args(args);
         }
         #[cfg(windows)]
         {
@@ -142,7 +314,9 @@ impl WhisperCppEngine {
         }
 
         // Never a limit on the CPU: slow is all it can be.
-        let audio = Duration::from_secs_f64(samples.len() as f64 / f64::from(rate.max(1)));
+        // All the pieces count: they share the run.
+        let samples: usize = pieces.iter().map(|p| p.len()).sum();
+        let audio = Duration::from_secs_f64(samples as f64 / f64::from(rate.max(1)));
         let limit = self
             .device
             .as_ref()
@@ -167,17 +341,14 @@ impl WhisperCppEngine {
             )));
         }
         if let Some(device) = &self.device {
-            if let Err(e) = crate::vulkan::check_used(&stderr, device) {
-                let _ = std::fs::remove_file(format!("{}.json", out_base.display()));
-                return Err(AsrError::Engine(e));
-            }
+            crate::vulkan::check_used(&stderr, device).map_err(AsrError::Engine)?;
         }
 
-        let json_path = PathBuf::from(format!("{}.json", out_base.display()));
         // bytes, not a string: the file is not always valid UTF-8 (see below)
-        let json = std::fs::read(&json_path)?;
-        let _ = std::fs::remove_file(&json_path);
-        parse_whisper_json(&json)
+        jsons
+            .iter()
+            .map(|json| parse_whisper_json(&std::fs::read(json)?))
+            .collect()
     }
 }
 
@@ -530,6 +701,91 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AsrError::Cancelled), "{err:?}");
+    }
+
+    fn args_text(wavs: &[&str], outs: &[&str], decode: &Decode<'_>) -> String {
+        let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<Vec<_>>();
+        cli_args(Path::new("m.bin"), &paths(wavs), &paths(outs), 8, decode)
+            .iter()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The command line every language but Hindi + English has always had.
+    #[test]
+    fn one_language_command_line_is_unchanged() {
+        let mut decode = Decode {
+            language: "en",
+            max_context: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            args_text(&["a.wav"], &["a"], &decode),
+            "-m m.bin -f a.wav -oj -of a -ml 1 -sow -t 8 -l en -mc 0"
+        );
+        // live captions: detected, with the last words as the prompt
+        assert!(response_file(&[], &decode).is_none());
+        decode.language = "auto";
+        decode.max_context = None;
+        decode.prompt = Some("so far");
+        assert_eq!(
+            args_text(&["a.wav"], &["a"], &decode),
+            "-m m.bin -f a.wav -oj -of a -ml 1 -sow -t 8 -l auto --prompt so far"
+        );
+    }
+
+    /// Several pieces load the model once, and the prompt reaches each window.
+    #[test]
+    fn pieces_share_one_command_line() {
+        let decode = Decode {
+            language: "auto",
+            max_context: Some(48),
+            prompt: Some("p"),
+            carry_prompt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            args_text(&["a.wav", "b.wav"], &["a", "b"], &decode),
+            "-m m.bin -f a.wav -f b.wav -oj -of a -of b -ml 1 -sow -t 8 -l auto -mc 48 \
+             --carry-initial-prompt --prompt p"
+        );
+        let detect = Decode {
+            language: "auto",
+            detect_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            args_text(&["a.wav", "b.wav"], &["a", "b"], &detect),
+            "-m m.bin -f a.wav -f b.wav -oj -of a -of b -ml 1 -sow -t 8 -l auto -dl"
+        );
+        // as a file on Windows: one argument a line, the prompt intact
+        let hindi = Decode {
+            prompt: Some(HINDI_ENGLISH_PROMPT),
+            ..decode
+        };
+        let args = cli_args(Path::new("m.bin"), &[], &[], 8, &hindi);
+        let file = response_file(&args, &hindi);
+        assert_eq!(file.is_some(), cfg!(windows));
+        if let Some(file) = file {
+            assert!(file.starts_with("-m\nm.bin\n"));
+            assert!(file.ends_with(&format!("--prompt\n{HINDI_ENGLISH_PROMPT}\n")));
+        }
+    }
+
+    /// Urdu is how whisper often hears Hindi; what it can't place is English.
+    #[test]
+    fn each_piece_is_hindi_or_english() {
+        for hindi in ["hi", "ur", "mr"] {
+            assert!(is_hindi(Some(hindi)), "{hindi}");
+        }
+        for english in [Some("en"), Some("cy"), Some("nn"), None] {
+            assert!(!is_hindi(english), "{english:?}");
+        }
+        // `-dl` writes the language and no words
+        let found = br#"{"result": {"language": "ur"}, "transcription": []}"#;
+        let found = parse_whisper_json(found).unwrap();
+        assert!(is_hindi(found.language.as_deref()) && found.words.is_empty());
     }
 
     #[test]

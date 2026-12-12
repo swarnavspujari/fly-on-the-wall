@@ -16,6 +16,7 @@ pub mod extraction;
 pub mod gpu;
 pub mod hw;
 mod import_commands;
+pub mod language;
 pub mod live;
 pub mod llm_commands;
 pub mod local_models;
@@ -164,6 +165,8 @@ pub fn run() {
             video_store::set_import_video_policy,
             video_store::estimate_screen_shrink,
             asr_commands::transcribe_meeting,
+            language::get_meeting_language,
+            language::set_meeting_language,
             asr_commands::get_transcript,
             asr_commands::get_cleaned_transcript,
             asr_commands::relabel_speaker,

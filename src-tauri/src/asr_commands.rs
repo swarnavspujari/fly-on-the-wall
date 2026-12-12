@@ -5,20 +5,23 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 use crate::state::AppState;
-use crate::{gpu, hw, models, pipeline, scheduler};
+use crate::{gpu, hw, language, models, pipeline, scheduler};
 
 type CmdResult<T> = Result<T, String>;
 
 /// Queue the pipeline for a meeting — it runs as soon as no recording is
 /// active (recording always wins). Progress arrives via `pipeline:progress`
-/// events and `pipeline_stage` ("waiting" while queued).
+/// events and `pipeline_stage` ("waiting" while queued). With a `language`,
+/// in that one: a run already under way starts over (see `language.rs`).
 #[tauri::command]
 pub fn transcribe_meeting(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     meeting_id: String,
+    language: Option<String>,
 ) -> CmdResult<()> {
-    scheduler::enqueue(&state, &scheduler::stage_emitter(&app), &meeting_id)
+    let on_stage = scheduler::stage_emitter(&app);
+    language::transcribe(&state, &on_stage, &meeting_id, language.as_deref())
 }
 
 #[tauri::command]
@@ -242,6 +245,11 @@ pub struct AsrSettings {
     /// Linux before the managed binaries are hosted), which tells the UI to
     /// show manual guidance instead of an Install button.
     pub engine_managed: bool,
+    /// The default spoken language, and the menu.
+    pub language: language::LanguageSetting,
+    /// Transcripts are expected to run on a graphics card: without one, a
+    /// meeting that can't go to Groq (Hindi + English) is slow.
+    pub gpu_expected: bool,
 }
 
 /// Async so it never queues behind (or in front of) other startup commands
@@ -317,6 +325,8 @@ pub async fn get_asr_settings(
         gpu_available: gpu::is_apple_silicon(),
         #[cfg(not(target_os = "macos"))]
         gpu_available: true,
+        language: language::setting(&storage),
+        gpu_expected: gpu::expected(&storage),
         hw: hw_info,
         models,
         engine_installed,
@@ -333,6 +343,9 @@ pub struct AsrSettingsUpdate {
     pub auto_transcribe: bool,
     /// `"auto"`, `"cpu"` or the id of a listed GPU.
     pub gpu_device: String,
+    /// The default spoken language; `None` leaves it as it is.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Some("") clears the stored key; None leaves it untouched.
     pub groq_key: Option<String>,
 }
@@ -341,6 +354,9 @@ pub struct AsrSettingsUpdate {
 pub fn set_asr_settings(state: State<'_, AppState>, update: AsrSettingsUpdate) -> CmdResult<()> {
     {
         let storage = state.storage.lock().unwrap();
+        if let Some(value) = &update.language {
+            language::save_setting(&storage, value)?;
+        }
         storage
             .set_setting("asr.tier", &update.tier)
             .map_err(|e| e.to_string())?;

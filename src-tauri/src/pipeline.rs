@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fly_asr::{RawTranscript, TranscribeOptions, TranscriptionEngine};
+use fly_asr::{language, RawTranscript, TranscribeOptions, TranscriptionEngine};
 use fly_core::align::{
     align_words_to_speakers, merge_channel_segments, segments_from_single_speaker, AlignOptions,
 };
@@ -371,7 +371,7 @@ async fn run_inner(
     // of a run the user just cancelled. Stale requests are dropped when the
     // user queues the meeting again (`scheduler::enqueue`).
 
-    let (recording, hint, data_dir, keep_local) = {
+    let (recording, hint, data_dir, keep_local, chosen_language) = {
         let storage = state.storage.lock().unwrap();
         let meeting = storage.get_meeting(meeting_id).map_err(|e| e.to_string())?;
         let hint = speaker_hint(&meeting);
@@ -394,6 +394,7 @@ async fn run_inner(
             hint,
             state.data_dir.clone(),
             privacy.effective_keep_local(),
+            crate::language::chosen(&storage, meeting_id)?,
         )
     };
 
@@ -474,17 +475,14 @@ async fn run_inner(
         }),
     };
 
-    // Meetings are transcribed in a fixed language ("asr.language" setting,
-    // default English, "auto" opts back into detection). Auto-detect on a
-    // language-less window (silence, noise) destabilizes whisper decoding —
-    // it was part of how a real meeting collapsed into a hallucination loop.
-    let language = match language_setting.as_deref() {
-        Some("auto") => None,
-        Some(lang) => Some(lang.to_string()),
-        None => Some("en".to_string()),
-    };
+    // Meetings are transcribed in a fixed language (the one chosen for this
+    // run or meeting, else the "asr.language" setting, default English; "auto"
+    // opts back into detection). Auto-detect on a language-less window
+    // (silence, noise) destabilizes whisper decoding — it was part of how a
+    // real meeting collapsed into a hallucination loop.
+    let spoken = chosen_language.resolve(language_setting.as_deref());
     let opts = TranscribeOptions {
-        language,
+        language: (spoken != language::AUTO).then(|| spoken.clone()),
         prompt: None,
         // decode 30 s windows independently: one bad window must never poison
         // the rest of the recording (observed: a loop consumed 63 minutes)
@@ -494,7 +492,18 @@ async fn run_inner(
     // Cloud ASR only with a stored key. A Groq toggle left on with no key
     // (e.g. the key never survived a settings change) must not sink the
     // pipeline — fall back to fully-local transcription, visibly.
-    let groq_key = if !cloud_asr_allowed(use_groq, &tier, keep_local) {
+    let cloud_allowed = cloud_asr_allowed(use_groq, &tier, keep_local);
+    let groq_key = if cloud_allowed && !crate::language::cloud_can(&spoken) {
+        // Groq takes one language for a whole upload, which loses the other.
+        emit_stage(
+            state,
+            on_stage,
+            meeting_id,
+            "ensuring-models",
+            Some("Hindi + English is transcribed on this computer".into()),
+        );
+        None
+    } else if !cloud_allowed {
         if use_groq || tier == "cloud" {
             // "Keep local" (per meeting or folder) overrides the Groq
             // setting: audio never leaves the device for this meeting.
@@ -627,6 +636,7 @@ async fn run_inner(
     } else {
         let model_id = model_override
             .unwrap_or_else(|| hw::default_model_for_tier(&tier, max_quality).to_string());
+        let model_id = hw::model_for_language(&model_id, opts.language.as_deref()).to_string();
         let whisper_exe = models::ensure_tool(
             on_model,
             &data_dir,
@@ -642,7 +652,11 @@ async fn run_inner(
         // disk — fall back to the best installed one, visibly.
         let (model_id, model_path) = match models::ensure(on_model, &data_dir, &model_id).await {
             Ok(path) => (model_id, path),
-            Err(e) => match models::best_installed_asr_model(&data_dir, &model_id) {
+            Err(e) => match models::best_installed_asr_model(
+                &data_dir,
+                &model_id,
+                opts.language.as_deref(),
+            ) {
                 Some((fallback_id, path)) => {
                     tracing::warn!(
                         wanted = %model_id, using = fallback_id, error = %e,
@@ -988,6 +1002,13 @@ async fn run_inner(
         storage
             .clear_cleaned_transcript(meeting_id)
             .map_err(|e| e.to_string())?;
+        // Now, not when the run was asked for: a run that fails leaves the
+        // meeting with its old transcript and that transcript's language.
+        if let Some(spoken) = language::canonical(&spoken) {
+            if let Err(e) = storage.set_meeting_language(meeting_id, Some(spoken)) {
+                tracing::warn!(meeting_id, error = %e, "couldn't save the meeting's language");
+            }
+        }
     }
 
     // 16 kHz intermediates and their checkpoints are pure derived data —

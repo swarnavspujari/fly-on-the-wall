@@ -467,11 +467,17 @@ pub struct ModelProgress {
 /// the wanted size is installed does a larger model win — a slow rescue still
 /// beats losing the meeting. Lets transcription proceed when the wanted model
 /// can't be downloaded (offline, CDN outage) but another model is on disk.
+/// Never a model `language` rules out: its poor transcript would replace a good
+/// one, where the download error says what to do.
 pub fn best_installed_asr_model(
     data_dir: &Path,
     wanted_id: &str,
+    language: Option<&str>,
 ) -> Option<(&'static str, PathBuf)> {
-    let asr: Vec<&'static Artifact> = registry().filter(|a| a.id.starts_with("ggml-")).collect();
+    let asr: Vec<&'static Artifact> = registry()
+        .filter(|a| a.id.starts_with("ggml-"))
+        .filter(|a| crate::hw::model_for_language(a.id, language) == a.id)
+        .collect();
     let wanted_idx = asr.iter().position(|a| a.id == wanted_id);
     let installed: Vec<(usize, &'static Artifact, PathBuf)> = asr
         .iter()
@@ -1952,7 +1958,7 @@ mod tests {
         let dst = tmp.path().join(a.probe_rel);
         std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
         std::fs::write(&dst, b"x").unwrap();
-        assert!(best_installed_asr_model(tmp.path(), "ggml-small-q5_1").is_none());
+        assert!(best_installed_asr_model(tmp.path(), "ggml-small-q5_1", None).is_none());
     }
 
     #[test]
@@ -1986,7 +1992,7 @@ mod tests {
     #[test]
     fn best_installed_stays_at_or_below_the_wanted_model() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(best_installed_asr_model(tmp.path(), "ggml-small-q5_1").is_none());
+        assert!(best_installed_asr_model(tmp.path(), "ggml-small-q5_1", None).is_none());
         for id in ["ggml-small-q5_1", "ggml-large-v3-q5_0"] {
             let a = artifact(id).unwrap();
             let p = tmp.path().join(a.probe_rel);
@@ -1994,14 +2000,21 @@ mod tests {
             std::fs::write(&p, b"x").unwrap();
         }
         // Wanted large → the largest installed wins.
-        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-large-v3-q5_0").unwrap();
+        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-large-v3-q5_0", None).unwrap();
         assert_eq!(id, "ggml-large-v3-q5_0");
         // Wanted small (Light tier) → the leftover large model must NOT win.
-        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-small-q5_1").unwrap();
+        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-small-q5_1", None).unwrap();
         assert_eq!(id, "ggml-small-q5_1");
         // Wanted medium, only small + large installed → small (at-or-below).
-        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-medium-q5_0").unwrap();
+        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-medium-q5_0", None).unwrap();
         assert_eq!(id, "ggml-small-q5_1");
+        // …but not for Hindi + English, which small can't do.
+        let wanted = "ggml-large-v3-turbo-q5_0";
+        let (id, _) = best_installed_asr_model(tmp.path(), wanted, Some("hi-en")).unwrap();
+        assert_eq!(id, "ggml-large-v3-q5_0");
+        let large = artifact(id).unwrap().probe_rel;
+        std::fs::remove_file(tmp.path().join(large)).unwrap();
+        assert!(best_installed_asr_model(tmp.path(), wanted, Some("hi-en")).is_none());
     }
 
     /// Only larger models installed → the smallest of them stands in.
@@ -2012,7 +2025,7 @@ mod tests {
         let p = tmp.path().join(a.probe_rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, b"x").unwrap();
-        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-small-q5_1").unwrap();
+        let (id, _) = best_installed_asr_model(tmp.path(), "ggml-small-q5_1", None).unwrap();
         assert_eq!(id, "ggml-large-v3-q5_0");
     }
 

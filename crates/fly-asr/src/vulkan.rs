@@ -79,11 +79,15 @@ fn parse_device_line(line: &str) -> Option<ListedDevice> {
     })
 }
 
-/// Point `cmd` at `device` and nothing else.
-pub fn select(cmd: &mut tokio::process::Command, device: &VulkanDevice) {
-    cmd.env_remove(VISIBLE_DEVICES_VAR)
-        .arg("-dev")
-        .arg(device.index.to_string());
+/// Point a run at `device` and nothing else: `args` are the arguments `cmd`
+/// is going to get.
+pub fn select(
+    cmd: &mut tokio::process::Command,
+    args: &mut Vec<std::ffi::OsString>,
+    device: &VulkanDevice,
+) {
+    cmd.env_remove(VISIBLE_DEVICES_VAR);
+    args.extend(["-dev".into(), device.index.to_string().into()]);
 }
 
 /// `Err` when a finished run didn't decode on `device`: whisper fell back to
@@ -244,9 +248,9 @@ mod tests {
     fn select_passes_the_index_and_drops_the_variable() {
         let mut cmd = tokio::process::Command::new("whisper-cli");
         cmd.env(VISIBLE_DEVICES_VAR, "1");
-        select(&mut cmd, &rtx(1));
+        let mut args = Vec::new();
+        select(&mut cmd, &mut args, &rtx(1));
         let cmd = cmd.as_std();
-        let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["-dev", "1"]);
         let var = cmd
             .get_envs()

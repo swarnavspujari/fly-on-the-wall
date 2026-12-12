@@ -53,6 +53,8 @@ const asr = (p: Partial<AsrSettings> = {}): AsrSettings => ({
   ],
   engine_installed: true,
   engine_managed: true,
+  language: { value: "en", options: [] },
+  gpu_expected: true,
   ...p,
 });
 
@@ -169,6 +171,7 @@ describe("transcript draft", () => {
         max_quality: saved.max_quality,
         auto_transcribe: saved.auto_transcribe,
         gpu_device: saved.hardware.choice,
+        language: saved.language.value,
         groq_key: null,
       });
     }
@@ -197,6 +200,7 @@ describe("transcript draft", () => {
     const d = asrDraftFrom(saved);
     expect(isAsrDirty({ ...d, quality: "best" }, saved, "")).toBe(true);
     expect(isAsrDirty({ ...d, gpuDevice: "cpu" }, saved, "")).toBe(true);
+    expect(isAsrDirty({ ...d, language: "hi-en" }, saved, "")).toBe(true);
     expect(isAsrDirty({ ...d, modelId: "ggml-small-q5_1" }, saved, "")).toBe(true);
     expect(isAsrDirty(d, saved, "gsk_")).toBe(true);
     expect(isAsrDirty(d, null, "gsk_")).toBe(false);

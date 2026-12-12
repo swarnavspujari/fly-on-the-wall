@@ -480,6 +480,12 @@ export interface GpuOff {
   device: string | null;
 }
 
+/** One entry of a spoken-language menu (fly_asr::language). */
+export interface LanguageOption {
+  value: string;
+  label: string;
+}
+
 export interface AsrSettings {
   tier: string;
   model_id: string | null;
@@ -499,6 +505,10 @@ export interface AsrSettings {
   /** This OS can install the engine in-app (a managed artifact exists);
    *  when false the UI shows manual install guidance instead of a button. */
   engine_managed: boolean;
+  /** The default spoken language, and the menu in order. */
+  language: { value: string; options: LanguageOption[] };
+  /** Transcripts are expected to run on a graphics card. */
+  gpu_expected: boolean;
 }
 
 export interface AsrSettingsUpdate {
@@ -507,6 +517,7 @@ export interface AsrSettingsUpdate {
   use_groq: boolean;
   max_quality: boolean;
   auto_transcribe: boolean;
+  language: string;
   /** "auto", "cpu" or the id of a listed GPU. */
   gpu_device: string;
   groq_key: string | null;

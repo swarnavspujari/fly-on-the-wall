@@ -266,6 +266,38 @@ mod tests {
         assert_eq!(hits.len(), 1);
     }
 
+    /// Hindi words come back whole from a saved transcript, its export and
+    /// search, vowel signs and conjuncts included.
+    #[test]
+    fn a_mixed_hindi_transcript_saves_exports_and_is_found() {
+        let (_dir, s) = test_storage();
+        let note = s.create_note("Standup", None).unwrap();
+        let m = s.create_meeting("Standup", &note.id, &[]).unwrap();
+        let text = "Print layout option पर क्लिक करें, फिर बजट देखेंगे।";
+        s.save_transcript(&fly_core::Transcript {
+            meeting_id: m.id.clone(),
+            language: Some("hi-en".into()),
+            engine: "whisper.cpp".into(),
+            segments: vec![fly_core::TranscriptSegment {
+                id: "s1".into(),
+                speaker_key: "mic".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: text.into(),
+                words: vec![],
+            }],
+            speakers: vec![],
+        })
+        .unwrap();
+        let saved = s.get_transcript(&m.id).unwrap().unwrap();
+        assert_eq!(saved.segments[0].text, text);
+        assert!(saved.to_vtt().contains(text));
+        for word in ["क्लिक", "बजट", "देखेंगे", "layout"] {
+            assert_eq!(s.search(word, 10).unwrap().len(), 1, "{word}");
+        }
+        assert!(s.search("मीटिंग", 10).unwrap().is_empty());
+    }
+
     #[test]
     fn keywords_need_every_word_questions_need_one() {
         let (_dir, s) = test_storage();
