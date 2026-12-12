@@ -235,4 +235,37 @@ describe("Editor › audio player on a compressed recording", () => {
     expect(host!.querySelector("audio")).toBeNull();
     expect(host!.querySelector('button[aria-label="Play recording"]')).not.toBeNull();
   });
+
+  it("falls back to the system player with the whole mix, and says when that fails too", async () => {
+    vi.spyOn(api, "preparePlayback").mockImplementation((_id, build) =>
+      build
+        ? Promise.reject(new Error("disk full"))
+        : Promise.resolve({ path: null, needs_build: true }),
+    );
+    const raw = vi.spyOn(api, "openAttachment");
+    const open = vi.spyOn(api, "openPlayback").mockRejectedValue("the disk is full");
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() =>
+      root!.render(
+        <ConfirmProvider>
+          <Harness />
+        </ConfirmProvider>,
+      ),
+    );
+    for (let i = 0; i < 3; i++) await act(async () => {});
+    const tab = [...host.querySelectorAll("button")].find((b) => b.textContent === "Transcript")!;
+    act(() => tab.click());
+    await act(async () => {});
+    const play = host.querySelector<HTMLButtonElement>('[aria-label="Play recording"]')!;
+    await act(async () => play.click());
+    for (let i = 0; i < 3; i++) await act(async () => {});
+    expect(open).toHaveBeenCalledWith("m1");
+    // never the microphone's file on its own
+    expect(raw).not.toHaveBeenCalled();
+    expect(host.querySelector('[role="alert"]')!.textContent).toBe(
+      "Couldn't play this recording: the disk is full",
+    );
+  });
 });

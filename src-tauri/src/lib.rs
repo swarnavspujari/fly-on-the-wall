@@ -8,6 +8,7 @@ pub mod audio_store;
 pub mod backups;
 mod calendar_commands;
 mod calendar_defaults;
+mod caption_guard;
 mod commands;
 pub mod connectors;
 pub mod embeddings;
@@ -152,6 +153,7 @@ pub fn run() {
             recording::open_privacy_settings,
             live::live_status,
             audio_store::prepare_playback,
+            audio_store::open_playback,
             audio_store::storage_report,
             audio_store::dismiss_compress_notice,
             backups::backup_status,
@@ -174,6 +176,9 @@ pub fn run() {
             asr_commands::pipeline_failure,
             asr_commands::get_asr_settings,
             asr_commands::set_asr_settings,
+            asr_commands::retest_gpu,
+            asr_commands::gpu_off_notice,
+            asr_commands::dismiss_gpu_off_notice,
             asr_commands::download_model,
             model_cleanup::model_storage_report,
             model_cleanup::delete_model_files,

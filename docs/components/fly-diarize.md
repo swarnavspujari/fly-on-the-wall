@@ -10,6 +10,7 @@ Turns a 16 kHz mono WAV into speaker turns (`spk_0`, `spk_1`, …) entirely on t
 - `crates/fly-diarize/Cargo.toml`: deps; `ort` pinned to `2.0.0-rc.13`, with per-target linking modes.
 - `crates/fly-diarize/src/lib.rs`: `DiarizationEngine` trait, `DiarizeOptions`, dust-cluster filter.
 - `crates/fly-diarize/src/sherpa.rs`: `SherpaDiarizeEngine` (sidecar call, output parsing, VBx hand-off, Linux onnxruntime loading).
+- `crates/fly-diarize/src/checkpoint.rs`: what a diarization has finished, kept next to its input wav (`*.diarpart.json`).
 - `crates/fly-diarize/src/embed.rs`: in-process ONNX speaker-embedding extractor (same model file as the sidecar).
 - `crates/fly-diarize/src/fbank.rs`: Kaldi-style 80-bin log-mel features and mean normalization.
 - `crates/fly-diarize/src/vbx.rs`: Rust port of BUT's VBx (Apache-2.0, credited in the header).
@@ -20,10 +21,10 @@ Turns a 16 kHz mono WAV into speaker turns (`spk_0`, `spk_1`, …) entirely on t
 | Group | Items | Where |
 |---|---|---|
 | Trait | `DiarizationEngine { id(), diarize(wav, opts) -> Vec<SpeakerTurn> }` | `crates/fly-diarize/src/lib.rs:65-68` |
-| Errors | `DiarizeError::{ModelMissing, BadAudio, Engine, Io}`, `Result<T>` | `lib.rs:19-31` |
+| Errors | `DiarizeError::{ModelMissing, BadAudio, Engine, Paused, Io}`, `Result<T>` | `lib.rs:19-31` |
 | Options | `DiarizeOptions { num_speakers, cluster_threshold (default 0.95), speaker_key_prefix ("spk") }` | `lib.rs:33-58` |
 | Dust filter | `drop_dust_clusters`, `drop_dust_clusters_with`, `DUST_FLOOR_MS` (15 s), `DUST_FRACTION` (5%) | `lib.rs:71-101` |
-| Sidecar engine | `SherpaDiarizeEngine { exe, segmentation_model, embedding_model, threads, refine: Option<VbxParams> }`, `parse_diarization_output` | `sherpa.rs:19-33`, `sherpa.rs:201-229` |
+| Sidecar engine | `SherpaDiarizeEngine { exe, segmentation_model, embedding_model, threads, refine: Option<VbxParams>, resume }`, `parse_diarization_output` | `sherpa.rs:19-33`, `sherpa.rs:201-229` |
 | VBx | `VbxParams` (default loopP 0.99, Fa 0.1, Fb 17, 40 iters), `VbxOutcome`, `vbx()` | `vbx.rs:17-56`, `vbx.rs:113` |
 | Refinement | `refine_with_vbx`, `VbxLab::{prepare, run}` (harness sweeps), `read_wav_mono_16k` | `refine.rs:104-318` |
 | Features / embeddings | `FbankComputer`, `apply_cmn`, `NUM_BINS`, `EmbeddingExtractor::{new, embed}` | `fbank.rs:17-163`, `embed.rs:12-73` |
@@ -41,7 +42,7 @@ None. The caller fills `DiarizeOptions`. The app sets `num_speakers` only from a
 None.
 
 ### Files and directories written
-None. The engine reads the WAV it is given (the app passes `<scratch_root>/<meeting_id>/*.16k.wav`) and the model files. The sidecar writes nothing; turns come back on stdout.
+With `resume: true`, `<input wav>` with extension `diarpart.json` after the sidecar and after the refinement; the caller deletes it. Keyed by the audio and the settings. With it the engine also stops with `DiarizeError::Paused` before the sidecar or during the refinement while `fly_sidecar::step_aside` is raised. Otherwise none. The engine reads the WAV it is given (the app passes `<scratch_root>/<meeting_id>/*.16k.wav`) and the model files. The sidecar writes nothing; turns come back on stdout.
 
 ### Network egress
 None. The crate has no HTTP dependency (`crates/fly-diarize/Cargo.toml:7-17`). Model and sidecar downloads belong to [app-models-gpu](app-models-gpu.md).
@@ -51,7 +52,7 @@ None. The crate has no HTTP dependency (`crates/fly-diarize/Cargo.toml:7-17`). M
 |---|---|---|
 | `sherpa-onnx-offline-speaker-diarization` | `--segmentation.pyannote-model=<seg.onnx> --embedding.model=<emb.onnx> --segmentation.num-threads=N --embedding.num-threads=N` plus **either** `--clustering.num-clusters=<n>` (a speaker count was given) **or** `--clustering.cluster-threshold=<t>`, then the wav path (`sherpa.rs:136-154`, `sherpa.rs:65-67`) | Windows: `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS` (`sherpa.rs:68-73`). Stdout lines `0.318 -- 6.865 speaker_00` are parsed and everything else is ignored (`sherpa.rs:201-229`). No timeout. |
 
-When VBx is on and no count is forced, the threshold sent is `VBX_INIT_THRESHOLD = 0.8`, a deliberate over-split, not the 0.95 default (`sherpa.rs:15-17`, `sherpa.rs:61-64`). VBx itself runs in-process on `spawn_blocking` (`sherpa.rs:108-127`).
+When VBx is on and no count is forced, the threshold sent is `VBX_INIT_THRESHOLD = 0.8`, a deliberate over-split, not the 0.95 default (`sherpa.rs:15-17`, `sherpa.rs:61-64`). VBx itself runs in-process, on a thread of its own at below-normal priority. Its embeddings are split over several ONNX sessions of two threads each (`refine.rs` `embed_cuts`): one 1.44 s piece is too little work for more. ONNX Runtime's own workers get the same priority (`embed.rs` `BackgroundThreads`).
 
 ### Secrets and keychain entries
 None.

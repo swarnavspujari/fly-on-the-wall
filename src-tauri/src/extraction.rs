@@ -670,6 +670,7 @@ pub async fn run_extraction(state: &AppState, meeting_id: &str) -> Result<Extrac
     let _model = state.foreground_ai();
     ensure_provider_ready(state).await?;
     let provider = build_provider(state, DataScope::Meeting(meeting_id))?;
+    let provider = crate::llm_commands::remember_in_pass(state, meeting_id, provider);
     let (meeting, transcript) = {
         let storage = state.storage.lock().unwrap();
         let meeting = storage.get_meeting(meeting_id).map_err(|e| e.to_string())?;

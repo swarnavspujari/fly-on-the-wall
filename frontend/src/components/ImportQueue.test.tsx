@@ -43,6 +43,8 @@ async function mount(
   s: ImportStaged,
   over: {
     pipelineError?: string | null;
+    pipeStage?: string;
+    pipeDetail?: string;
     onRetry?: () => void;
     onFilesChange?: (before: ImportFile[], after: ImportFile[]) => void;
   } = {},
@@ -55,8 +57,8 @@ async function mount(
     root!.render(
       <ImportQueue
         staged={s}
-        pipeStage={null}
-        pipeDetail={null}
+        pipeStage={over.pipeStage ?? null}
+        pipeDetail={over.pipeDetail ?? null}
         pipelineError={over.pipelineError ?? null}
         onTranscribe={onTranscribe}
         onRetry={over.onRetry ?? (() => {})}
@@ -85,6 +87,18 @@ afterEach(() => {
   host?.remove();
   root = null;
   host = null;
+});
+
+describe("ImportQueue waiting for a recording", () => {
+  it("says what it is waiting for", async () => {
+    const running = { ...staged([file("a")]), started: true };
+    await mount(running, {
+      pipeStage: "waiting",
+      pipeDetail: "Waiting for the recording to finish",
+    });
+    expect(host!.textContent).toContain("Waiting for the recording to finish");
+    expect(host!.textContent).not.toContain("recording comes first");
+  });
 });
 
 describe("ImportQueue per-file failures", () => {

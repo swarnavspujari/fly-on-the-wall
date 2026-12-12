@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  audioInTrouble,
   chipHeading,
   classifyWarning,
   healthChips,
@@ -176,5 +177,14 @@ describe("chipHeading", () => {
   it("keeps the stronger heading when a side may be missing entirely", () => {
     const others = healthChips([SYSTEM_LOST, MUTED], false)[1];
     expect(chipHeading(others)).toBe("The other participants may be missing from this recording");
+  });
+});
+
+describe("audioInTrouble", () => {
+  it("is about audio going missing, not about a quiet output", () => {
+    expect(audioInTrouble([])).toBe(false);
+    expect(audioInTrouble([MUTED, VOLUME_ZERO])).toBe(false);
+    expect(audioInTrouble([MUTED, LOOPBACK])).toBe(true);
+    expect(audioInTrouble(["Your microphone has gaps: 1.2 s was lost because…"])).toBe(true);
   });
 });

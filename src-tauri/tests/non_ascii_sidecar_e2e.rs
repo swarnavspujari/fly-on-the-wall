@@ -120,6 +120,7 @@ async fn sherpa_diarizes_when_every_input_sits_in_a_non_ascii_folder() {
         embedding_model: emb,
         threads: 2,
         refine: None,
+        resume: false,
     };
     let turns = engine
         .diarize(
@@ -159,6 +160,7 @@ async fn whisper_transcribes_when_model_and_temp_dir_are_non_ascii() {
         model,
         threads: 4,
         force_cpu: true,
+        device: None,
         resume: false,
     };
     let out = engine

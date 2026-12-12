@@ -58,6 +58,9 @@ pub async fn app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
 /// a stored API key at another host or steer file deletes.
 pub fn is_webview_setting_key(key: &str) -> bool {
     const PREFIXES: &[&str] = &["consent.", "capture.", "ui."];
+    if key == crate::live::ENABLED_KEY {
+        return true;
+    }
     key.len() <= 128
         && PREFIXES.iter().any(|p| key.starts_with(p))
         && key
@@ -821,6 +824,8 @@ mod security_tests {
     fn webview_can_only_touch_ui_level_settings() {
         assert!(ok("consent.recording_notice_accepted"));
         assert!(ok("capture.mic_device_id"));
+        assert!(writable("live.enabled"));
+        assert!(!ok("live.enabled.x") && !ok("live.other"));
         assert!(ok("consent.cloud_llm.anthropic"));
         for bad in [
             "llm.openai.base_url",

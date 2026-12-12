@@ -671,3 +671,34 @@ describe("AppNotices › no backup of the library was saved", () => {
     expect(notice(host)).toBeUndefined();
   });
 });
+
+describe("AppNotices › transcripts made on the CPU for now", () => {
+  const notice = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLElement>(".fly-notice")].find((n) =>
+      n.textContent?.includes("Transcripts are made on the CPU for now"),
+    );
+
+  it("asks again once a run has chosen its hardware, and Dismiss tells the backend", async () => {
+    const ask = vi.spyOn(api, "gpuOffNotice").mockResolvedValue(null);
+    const dismiss = vi.spyOn(api, "dismissGpuOffNotice").mockResolvedValue();
+    const { host, rerender } = render(<AppNotices {...props()} />);
+    await flush();
+    expect(notice(host)).toBeUndefined();
+    ask.mockResolvedValue({ cause: "failed", device: "Test GPU" });
+    const stage = (stage: string) =>
+      act(() => eventHandlers["pipeline:progress"]({ payload: { meeting_id: "m1", stage } }));
+    stage("transcribing");
+    await flush();
+    expect(ask).toHaveBeenCalledTimes(1);
+    stage("preparing-audio");
+    await flush();
+    expect(notice(host)!.textContent).toContain("Test GPU failed.");
+    rerender(<AppNotices {...props({ recordingActive: true })} />);
+    expect(notice(host)).toBeUndefined();
+    rerender(<AppNotices {...props()} />);
+    click(host.querySelector('[aria-label="Dismiss"]'));
+    await flush();
+    expect(notice(host)).toBeUndefined();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  });
+});

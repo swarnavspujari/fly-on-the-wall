@@ -68,7 +68,7 @@ Per-file progress during ASR: `import_transcribe` stores `boundaries_ms` (the cu
 ### External processes
 | Process | Args | Notes |
 |---|---|---|
-| `ffmpeg` (managed sidecar or PATH) | `-i <src> -hide_banner -ac 1 -ar 16000 -vn -y <dst.part.wav>` (`import_commands.rs:293-297`) | Windows `CREATE_NO_WINDOW` only. It runs at normal priority, and conversion is not deferred while a recording is active; only the pipeline waits (inferred from `import_commands.rs:600-672`). Stderr becomes one sentence per file (`describe_ffmpeg_failure`, `import_commands.rs:135-164`). Launch failure or missing ffmpeg fails the whole batch; a rejected file fails only itself. No timeout. |
+| `ffmpeg` (managed sidecar or PATH) | `-i <src> -hide_banner -ac 1 -ar 16000 -vn -y <dst.part.wav>` (`import_commands.rs:293-297`) | Windows `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS`, nice 10 elsewhere. Conversion is not deferred while a recording is active, but drops to idle priority then (`fly_sidecar::output`); only the pipeline waits (inferred from `import_commands.rs:600-672`). Stderr becomes one sentence per file (`describe_ffmpeg_failure`, `import_commands.rs:135-164`). Launch failure or missing ffmpeg fails the whole batch; a rejected file fails only itself. No timeout. |
 
 ### Secrets and keychain entries
 None.

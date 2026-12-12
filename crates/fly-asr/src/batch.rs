@@ -100,6 +100,7 @@ where
             done_ms: 0,
             total_ms: total_speech_ms,
             quota_wait_ms: None,
+            decoded_now: false,
         });
     }
     for (i, (batch, progress)) in batches
@@ -110,7 +111,10 @@ where
         if let Some(done) = resumed.get(i) {
             language = language.or_else(|| done.language.clone());
             words.extend(done.words.iter().cloned());
-            on_progress(progress);
+            on_progress(crate::TranscribeProgress {
+                decoded_now: false,
+                ..progress
+            });
             continue;
         }
         // between batches is the cheap place to abort: everything decoded

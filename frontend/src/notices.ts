@@ -4,6 +4,8 @@
  *  them out. Kept free of React so vitest covers the per-OS copy directly. */
 
 import { briefError } from "./pipelineNotice";
+import { gpuOffReason } from "./settingsModel";
+import type { GpuOff } from "./types";
 import type { UpdatePhase } from "./updater";
 
 /** Stack order (spec §3.7): system audio > pipeline error > update, with
@@ -19,6 +21,8 @@ export const NOTICE_PRIORITY = {
   /** The pre-upgrade library backup was skipped or failed (once). */
   noBackup: 1.1,
   update: 1,
+  /** Transcription fell back to the CPU (once per reason). */
+  gpuOff: 1.05,
   /** One-time "recordings compressed": good news, never urgent. */
   compressed: 0.5,
 } as const;
@@ -49,6 +53,23 @@ export function audioLostCopy(lost: AudioLost): NoticeCopy {
     title: "Part of the last recording is missing",
     cause: `${what} ${parts.length > 1 ? "were" : "was"} lost because the computer was too busy. Those moments are silent in the recording and missing from its transcript.`,
     steps: ["Before your next meeting, close apps that keep the computer busy."],
+    details: null,
+  };
+}
+
+/** Transcription is on the CPU although a graphics card was wanted. */
+export function gpuOffCopy(off: GpuOff): NoticeCopy {
+  const again = "Then choose Test again in Settings › Transcripts › More options.";
+  const steps = {
+    download: [],
+    damaged: ["Allow ggml-vulkan.dll in your security software.", again],
+    listing: ["Restart the computer, and update the graphics card's driver.", again],
+    failed: ["Update the graphics card's driver.", again],
+  }[off.cause];
+  return {
+    title: "Transcripts are made on the CPU for now",
+    cause: `${gpuOffReason(off)} Transcripts still work, but take longer.`,
+    steps,
     details: null,
   };
 }

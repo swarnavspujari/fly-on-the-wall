@@ -152,6 +152,7 @@ impl ParakeetEngine {
             "flyonthewall-parakeet-{}.wav",
             uuid::Uuid::new_v4()
         ));
+        let _wav = crate::TempFile(wav_path.clone());
         fly_audio::mix::write_wav_mono_16(&wav_path, samples, rate)
             .map_err(|e| AsrError::Engine(format!("write chunk wav: {e}")))?;
 
@@ -191,8 +192,7 @@ impl ParakeetEngine {
             cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
 
-        let output = cmd
-            .output()
+        let output = fly_sidecar::output(&mut cmd)
             .await
             .map_err(|e| AsrError::Engine(format!("failed to launch parakeet-cli: {e}")));
         let _ = std::fs::remove_file(&wav_path);

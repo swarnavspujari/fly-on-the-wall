@@ -99,6 +99,70 @@ fn labels_to_turns(subsegs: &[(u64, u64, usize)], labels: &[usize]) -> Vec<Speak
     turns
 }
 
+/// Threads per embedding session. One subsegment is too little work to share
+/// out: eight threads on it were barely faster than one, and used three times
+/// the processor time. Two, not one, because one gives different last digits
+/// than any larger number, and the speakers found must not depend on that.
+const THREADS_PER_SESSION: usize = 2;
+
+type Cut = (u64, u64, usize);
+type Embedded = (Cut, Vec<f32>);
+
+/// Embed each cut (too short a one is left out), in order. The thread budget
+/// goes to several sessions working on different stretches. `Ok(None)`: given
+/// up because `stop` said so.
+fn embed_cuts(
+    samples_16k: &[f32],
+    cuts: &[Cut],
+    embedding_model: &Path,
+    threads: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<Embedded>>, String> {
+    let embed = |cuts: &[Cut]| -> Result<Option<Vec<Embedded>>, String> {
+        let mut extractor =
+            EmbeddingExtractor::new(embedding_model, threads.min(THREADS_PER_SESSION))?;
+        let mut out = Vec::with_capacity(cuts.len());
+        for &(s, e, label) in cuts {
+            if stop() {
+                return Ok(None);
+            }
+            let (a, b) = (
+                (s as usize * 16).min(samples_16k.len()),
+                (e as usize * 16).min(samples_16k.len()),
+            );
+            if b <= a {
+                continue;
+            }
+            if let Some(emb) = extractor.embed(&samples_16k[a..b])? {
+                out.push(((s, e, label), emb));
+            }
+        }
+        Ok(Some(out))
+    };
+    let sessions = (threads / THREADS_PER_SESSION).max(1);
+    let stretch = cuts.len().div_ceil(sessions).max(1);
+    let parts: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = cuts
+            .chunks(stretch)
+            .map(|part| {
+                scope.spawn(|| {
+                    fly_sidecar::lower_this_thread();
+                    embed(part)
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join()).collect()
+    });
+    let mut all = Vec::with_capacity(cuts.len());
+    for part in parts {
+        match part.map_err(|_| "an embedding thread panicked".to_string())?? {
+            Some(part) => all.extend(part),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(all))
+}
+
 /// Subsegment embeddings + the whitened scoring space, prepared once so
 /// parameter sweeps (the harness grid) can re-run VBx cheaply.
 pub struct VbxLab {
@@ -121,28 +185,29 @@ impl VbxLab {
         embedding_model: &Path,
         threads: usize,
     ) -> Result<Self, String> {
+        Self::prepare_unless(samples_16k, init_turns, embedding_model, threads, &|| false)
+            .map(|lab| lab.expect("never asked to stop"))
+    }
+
+    /// [`prepare`](Self::prepare), given up (`Ok(None)`) as soon as `stop`
+    /// says so; asked before every embedding, i.e. every few milliseconds.
+    fn prepare_unless(
+        samples_16k: &[f32],
+        init_turns: &[SpeakerTurn],
+        embedding_model: &Path,
+        threads: usize,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Self>, String> {
         let (cuts, _keys) = cut_subsegments(init_turns);
         if cuts.is_empty() {
             return Err("no subsegments to embed (empty or too-short turns)".into());
         }
 
         let started = std::time::Instant::now();
-        let mut extractor = EmbeddingExtractor::new(embedding_model, threads)?;
-        let mut subsegs = Vec::with_capacity(cuts.len());
-        let mut embs: Vec<Vec<f32>> = Vec::with_capacity(cuts.len());
-        for (s, e, label) in cuts {
-            let (a, b) = (
-                (s as usize * 16).min(samples_16k.len()),
-                (e as usize * 16).min(samples_16k.len()),
-            );
-            if b <= a {
-                continue;
-            }
-            if let Some(emb) = extractor.embed(&samples_16k[a..b])? {
-                subsegs.push((s, e, label));
-                embs.push(emb);
-            }
-        }
+        let Some(embedded) = embed_cuts(samples_16k, &cuts, embedding_model, threads, stop)? else {
+            return Ok(None);
+        };
+        let (subsegs, embs): (Vec<_>, Vec<_>) = embedded.into_iter().unzip();
         let embed_secs = started.elapsed().as_secs_f64();
         if embs.is_empty() {
             return Err("no subsegment produced an embedding".into());
@@ -213,7 +278,7 @@ impl VbxLab {
             *p = p.max(1e-3);
         }
 
-        Ok(Self {
+        Ok(Some(Self {
             n_subsegs: subsegs.len(),
             subsegs,
             x,
@@ -221,7 +286,7 @@ impl VbxLab {
             n_init,
             phi,
             embed_secs,
-        })
+        }))
     }
 
     /// One VBx pass → refined speaker turns (+ iteration count).
@@ -241,15 +306,20 @@ impl VbxLab {
 }
 
 /// The full refinement step the engine runs: prepare + one pass with the
-/// shipped parameters.
+/// shipped parameters. `Ok(None)`: given up because `stop` said so.
 pub fn refine_with_vbx(
     samples_16k: &[f32],
     init_turns: &[SpeakerTurn],
     embedding_model: &Path,
     threads: usize,
     params: &VbxParams,
-) -> Result<Vec<SpeakerTurn>, String> {
-    let lab = VbxLab::prepare(samples_16k, init_turns, embedding_model, threads)?;
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<SpeakerTurn>>, String> {
+    let Some(lab) =
+        VbxLab::prepare_unless(samples_16k, init_turns, embedding_model, threads, stop)?
+    else {
+        return Ok(None);
+    };
     let (turns, iters) = lab.run(params);
     tracing::info!(
         subsegments = lab.n_subsegs,
@@ -267,7 +337,7 @@ pub fn refine_with_vbx(
             .len(),
         "vbx refinement done"
     );
-    Ok(turns)
+    Ok(Some(turns))
 }
 
 /// Read a wav as 16 kHz mono f32 — the pipeline always hands the diarizer

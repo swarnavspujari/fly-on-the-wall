@@ -72,8 +72,8 @@ None.
 - `CaptureConfig.out_dir` (created with `create_dir_all`, `cpal_backend.rs:95`), all files named after `base_name`:
   - `<base>.mic.wav` — mono 16-bit at the input device's native rate. Written by the writer thread, header refreshed every second (a crash leaves a playable file).
   - `<base>.system.wav` — mono 16-bit at the WASAPI output's native rate, 48 kHz on Linux, the tap's rate on macOS. Only when loopback started.
-  - `<base>.mixed.wav` — 16 kHz mono mix of both channels, for ASR (`cpal_backend.rs:438-439`).
-  - `<base>.playback.wav` — native-rate mix, only when both channels exist. For a mic-only capture, `playback_path` points at the mic WAV (`cpal_backend.rs:443-455`).
+  - `<base>.mixed.wav` — 16 kHz mono ASR input of a mic-only capture. Two-channel captures have none: each channel is transcribed on its own (`cpal_backend.rs:438-439`).
+  - No listening mix: `playback_path` points at the mic WAV for a mic-only capture and is `None` for two channels, whose mix `derive::regenerate` builds when someone presses Play.
 - macOS probe: `<OS temp>/fotw-tap-preflight-<pid>.wav`, deleted after the probe (`coreaudio_tap.rs:180,197`).
 
 ### Network egress

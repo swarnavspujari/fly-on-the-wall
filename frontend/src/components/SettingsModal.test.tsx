@@ -418,6 +418,35 @@ describe("Settings overlay", () => {
     expect(byText("button", "Open logs folder")).not.toBeNull();
   });
 
+  it("saves the transcription hardware and tests it again", async () => {
+    await open({ initialFocus: "engine" });
+    const menu = $<HTMLSelectElement>('select[aria-label="Transcription hardware"]')!;
+    const helper = () => $(`#${menu.getAttribute("aria-describedby")}`)!.textContent;
+    expect(menu.value).toBe("auto");
+    expect(helper()).toContain("A short speed test runs before the next transcript.");
+    await choose(menu, "cpu");
+    expect(helper()).toContain("Slower");
+    await click(byText("button", "Save changes")!);
+    expect((await api.getAsrSettings()).hardware.choice).toBe("cpu");
+    await choose(menu, "auto");
+    await click(byText("button", "Save changes")!);
+    expect((await api.getAsrSettings()).hardware.choice).toBe("auto");
+  });
+
+  it("keeps the keyboard in the hardware row after Test again", async () => {
+    const saved = await api.getAsrSettings();
+    const off = { cause: "listing" as const, device: null };
+    const failed = { ...saved, hardware: { ...saved.hardware, off } };
+    const spy = vi.spyOn(api, "getAsrSettings").mockResolvedValue(failed);
+    await open({ initialFocus: "engine" });
+    const button = byText("button", "Test again")! as HTMLButtonElement;
+    button.focus();
+    spy.mockRestore();
+    await click(button);
+    expect(byText("button", "Test again")).toBeFalsy();
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Transcription hardware");
+  });
+
   it("deep link 'engine' opens Transcripts › More options at the models list", async () => {
     await open({ initialFocus: "engine" });
     const row = $("#settings-row-engine")!;
@@ -564,6 +593,43 @@ describe("RestartRequired", () => {
     });
     await flush();
     expect(document.activeElement?.textContent).toBe("Restart now");
+  });
+});
+
+describe("Recording › Live captions", () => {
+  const caption = () => $('[aria-label="Live captions"]')!;
+
+  it("is on by default, saves at once, and shows what was saved", async () => {
+    const set = vi.spyOn(api, "setAppSetting");
+    await open();
+    expect(caption().getAttribute("aria-checked")).toBe("true");
+    await click(caption());
+    expect(caption().getAttribute("aria-checked")).toBe("false");
+    expect(set).toHaveBeenCalledWith("live.enabled", "false");
+    expect(await api.getAppSetting("live.enabled")).toBe("false");
+    await click(caption());
+    expect(set).toHaveBeenLastCalledWith("live.enabled", "true");
+  });
+
+  it("opens switched off when captions were turned off", async () => {
+    await api.setAppSetting("live.enabled", "false");
+    await open();
+    expect(caption().getAttribute("aria-checked")).toBe("false");
+    await api.setAppSetting("live.enabled", "true");
+  });
+
+  it("goes back and says why when it can't be saved", async () => {
+    vi.spyOn(api, "setAppSetting").mockRejectedValueOnce("the database is busy");
+    await open();
+    await click(caption());
+    expect(caption().getAttribute("aria-checked")).toBe("true");
+    expect(host!.textContent).toContain("the database is busy");
+  });
+
+  it("is found by searching for it", async () => {
+    await open();
+    await type($<HTMLInputElement>("input[type=search]")!, "live captions");
+    expect(headings()).toEqual(["Recording"]);
   });
 });
 

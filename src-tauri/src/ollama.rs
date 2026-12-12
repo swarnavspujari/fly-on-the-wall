@@ -140,6 +140,8 @@ pub async fn ensure_running(state: &AppState) -> Result<(), String> {
             let child = cmd
                 .spawn()
                 .map_err(|e| format!("could not start Ollama ({}): {e}", exe.display()))?;
+            // a model answering must not slow down the app in use, or a call
+            fly_sidecar::keep_below_normal(&child);
             tracing::info!(exe = %exe.display(), "started managed `ollama serve`");
             *guard = Some(child);
         }

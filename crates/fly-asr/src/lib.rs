@@ -13,6 +13,7 @@ pub mod checkpoint;
 pub mod groq;
 pub mod parakeet;
 pub mod retry;
+pub mod vulkan;
 pub mod whisper_cpp;
 
 use std::path::Path;
@@ -64,6 +65,16 @@ pub const REJECTED_MARKER: &str = "cloud ASR rejected the request";
 /// Display text of [`AsrError::Cancelled`], matched by the scheduler to tell
 /// a user-requested abort from a real failure (no retry, no error UI).
 pub const CANCELLED_MARKER: &str = "transcription cancelled";
+
+/// Deletes a decode's temp file when the decode ends, also when it is given
+/// up halfway (its future dropped).
+pub(crate) struct TempFile(pub(crate) std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscribeOptions {
@@ -219,6 +230,8 @@ pub struct TranscribeProgress {
     /// `done_ms`/`total_ms` still describe completed work, so the UI can say
     /// "42%, waiting for cloud quota" instead of showing a fake spinner.
     pub quota_wait_ms: Option<u64>,
+    /// A batch was decoded just now, rather than read from a checkpoint.
+    pub decoded_now: bool,
 }
 
 /// Sink for [`TranscribeProgress`] events during one transcription run.

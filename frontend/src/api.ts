@@ -12,6 +12,7 @@ const llmSettingsChanged = (): void => {
   window.dispatchEvent(new Event(LLM_SETTINGS_CHANGED_EVENT));
 };
 import type {
+  LiveStatus,
   CalendarAttendee,
   MeetingSeed,
   AppInfo,
@@ -46,6 +47,7 @@ import type {
   AsrSettings,
   AsrSettingsUpdate,
   Folder,
+  GpuOff,
   LlmSettings,
   LlmSettingsUpdate,
   CutOffMeetings,
@@ -146,15 +148,13 @@ export const api = {
   getMeetingsForNote: (noteId: string) => invoke<Meeting[]>("get_meetings_for_note", { noteId }),
   /** Latest live-caption status for a meeting (catch-up for the live pane —
    *  a status emitted before the pane mounted would otherwise be lost). */
-  liveStatus: (meetingId: string) =>
-    invoke<{ meeting_id: string; state: "ready" | "unavailable"; detail: string } | null>(
-      "live_status",
-      { meetingId },
-    ),
+  liveStatus: (meetingId: string) => invoke<LiveStatus | null>("live_status", { meetingId }),
   /** The file the player streams. `build` rebuilds a compressed recording's
    *  playback mix (on Play); without it, opening a note never does work. */
   preparePlayback: (meetingId: string, build: boolean) =>
     invoke<PlaybackSource | null>("prepare_playback", { meetingId, build }),
+  /** Play a recording in the system's own player (the same file). */
+  openPlayback: (meetingId: string) => invoke<void>("open_playback", { meetingId }),
   /** Settings › Storage: sizes by kind plus the compression job's status. */
   storageReport: () => invoke<StorageReport>("storage_report"),
   /** The one-time "recordings compressed" notice was seen. */
@@ -211,6 +211,10 @@ export const api = {
   // ASR settings & models
   getAsrSettings: () => invoke<AsrSettings>("get_asr_settings"),
   setAsrSettings: (update: AsrSettingsUpdate) => invoke<void>("set_asr_settings", { update }),
+  /** "Test again": forget the GPUs' speed tests and failures. */
+  retestGpu: () => invoke<void>("retest_gpu"),
+  gpuOffNotice: () => invoke<GpuOff | null>("gpu_off_notice"),
+  dismissGpuOffNotice: () => invoke<void>("dismiss_gpu_off_notice"),
   downloadModel: (id: string) => invoke<string>("download_model", { id }),
   modelStorageReport: () => invoke<ModelStorageReport>("model_storage_report"),
   /** Per-row Delete sends one id; Free up sends everything its confirm listed.
