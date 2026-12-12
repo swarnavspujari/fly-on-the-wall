@@ -52,7 +52,7 @@ None. The crate has no HTTP dependency (`crates/fly-diarize/Cargo.toml:7-17`). M
 |---|---|---|
 | `sherpa-onnx-offline-speaker-diarization` | `--segmentation.pyannote-model=<seg.onnx> --embedding.model=<emb.onnx> --segmentation.num-threads=N --embedding.num-threads=N` plus **either** `--clustering.num-clusters=<n>` (a speaker count was given) **or** `--clustering.cluster-threshold=<t>`, then the wav path (`sherpa.rs:136-154`, `sherpa.rs:65-67`) | Windows: `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS` (`sherpa.rs:68-73`). Stdout lines `0.318 -- 6.865 speaker_00` are parsed and everything else is ignored (`sherpa.rs:201-229`). No timeout. |
 
-When VBx is on and no count is forced, the threshold sent is `VBX_INIT_THRESHOLD = 0.8`, a deliberate over-split, not the 0.95 default (`sherpa.rs:15-17`, `sherpa.rs:61-64`). VBx itself runs in-process on `spawn_blocking` (`sherpa.rs:108-127`).
+When VBx is on and no count is forced, the threshold sent is `VBX_INIT_THRESHOLD = 0.8`, a deliberate over-split, not the 0.95 default (`sherpa.rs:15-17`, `sherpa.rs:61-64`). VBx itself runs in-process, on a thread of its own at below-normal priority. Its embeddings are split over several ONNX sessions of two threads each (`refine.rs` `embed_cuts`): one 1.44 s piece is too little work for more. ONNX Runtime's own workers get the same priority (`embed.rs` `BackgroundThreads`).
 
 ### Secrets and keychain entries
 None.

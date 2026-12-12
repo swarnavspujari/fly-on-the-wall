@@ -89,6 +89,7 @@ pub async fn output_within(
         .kill_on_drop(true)
         .spawn()?;
     let process = priority::Process::of(&child);
+    process.start_low();
     let done = child.wait_with_output();
     tokio::pin!(done);
     let mut lowered = false;
@@ -116,6 +117,22 @@ pub async fn output_within(
     }
 }
 
+/// Hold a long-running server we started, and every process it starts, below
+/// normal priority. On Windows the server's own flag isn't enough: Ollama
+/// starts its model process ABOVE normal. Elsewhere children inherit it.
+pub fn keep_below_normal(server: &std::process::Child) {
+    if let Err(e) = priority::keep_below_normal(server) {
+        tracing::warn!(error = %e, "couldn't lower a server's priority");
+    }
+}
+
+/// Make the calling thread background work, like the sidecars: foreground apps
+/// and the capture come first. For a thread that does nothing else, since it
+/// can't be undone everywhere.
+pub fn lower_this_thread() {
+    priority::lower_this_thread();
+}
+
 #[cfg(windows)]
 mod priority {
     use windows::Win32::Foundation::HANDLE;
@@ -125,6 +142,46 @@ mod priority {
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     };
 
+    /// A job object with a priority class: processes in it can't have
+    /// another, whatever they ask for, and their children join it.
+    pub fn keep_below_normal(server: &std::process::Child) -> windows::core::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicLimitInformation,
+            SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+        };
+        let limits = JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            LimitFlags: JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+            PriorityClass: BELOW_NORMAL_PRIORITY_CLASS.0,
+            ..Default::default()
+        };
+        // SAFETY: the job handle is ours and closed below (the job lives on
+        // with its processes), the struct is the one the class expects, and
+        // `server` owns an open process handle.
+        unsafe {
+            let job = CreateJobObjectW(None, None)?;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectBasicLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
+            )
+            .and_then(|()| AssignProcessToJobObject(job, HANDLE(server.as_raw_handle())));
+            let _ = CloseHandle(job);
+            set
+        }
+    }
+
+    pub fn lower_this_thread() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: a pseudo handle, always valid for the calling thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+
     /// The child's own handle, as a number so the waiting future stays `Send`.
     /// Only used while that future still owns the child, so it stays open.
     pub struct Process(Option<usize>);
@@ -133,6 +190,9 @@ mod priority {
         pub fn of(child: &tokio::process::Child) -> Self {
             Self(child.raw_handle().map(|h| h as usize))
         }
+
+        /// Nothing to do: each caller starts its sidecar below normal.
+        pub fn start_low(&self) {}
 
         pub fn set_lowered(&self, lowered: bool) {
             let Some(handle) = self.0 else { return };
@@ -177,8 +237,31 @@ mod priority {
 
 #[cfg(unix)]
 mod priority {
-    /// Lowest "nice" priority.
+    /// What Windows' "below normal" is there: foreground apps come first,
+    /// with no cost while the computer is idle.
+    const NICE_LOW: libc::c_int = 10;
     const NICE_LOWEST: libc::c_int = 19;
+
+    pub fn keep_below_normal(server: &std::process::Child) -> std::io::Result<()> {
+        // SAFETY: plain syscall on our own, not yet reaped, child.
+        match unsafe { libc::setpriority(libc::PRIO_PROCESS, server.id(), NICE_LOW) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
+    pub fn lower_this_thread() {
+        // SAFETY: both act on the calling thread only.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        }
+        // (who = 0: Linux keeps nice values per thread)
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, NICE_LOW);
+        }
+    }
 
     pub struct Process(Option<u32>);
 
@@ -187,26 +270,29 @@ mod priority {
             Self(child.id())
         }
 
+        pub fn start_low(&self) {
+            self.renice(NICE_LOW);
+        }
+
         /// One way: an unprivileged process can't raise a nice value again.
         /// A sidecar lowered for a recording finishes at nice 19, which only
         /// matters while something else wants the CPU.
         pub fn set_lowered(&self, lowered: bool) {
-            let (Some(pid), true) = (self.0, lowered) else {
-                return;
-            };
-            // SAFETY: plain syscall on our own, not yet reaped, child.
-            let lower =
-                |id: u32| unsafe { libc::setpriority(libc::PRIO_PROCESS, id, NICE_LOWEST) == 0 };
-            let mut ok = lower(pid);
-            // Linux keeps nice values per thread, and the workers are running.
-            for thread in threads(pid) {
-                ok &= lower(thread);
-            }
-            if ok {
+            if lowered && self.renice(NICE_LOWEST) {
                 tracing::info!("sidecar priority lowered for a recording");
-            } else {
+            }
+        }
+
+        fn renice(&self, nice: libc::c_int) -> bool {
+            let Some(pid) = self.0 else { return false };
+            // SAFETY: plain syscall on our own, not yet reaped, child.
+            let set = |id: u32| unsafe { libc::setpriority(libc::PRIO_PROCESS, id, nice) == 0 };
+            // Linux keeps nice values per thread, and the workers are running.
+            let ok = threads(pid).into_iter().fold(set(pid), |ok, t| ok & set(t));
+            if !ok {
                 tracing::debug!("couldn't lower a sidecar's priority");
             }
+            ok
         }
     }
 
@@ -322,6 +408,30 @@ mod tests {
         process.set_lowered(false);
         assert_eq!(class(&child), BELOW_NORMAL_PRIORITY_CLASS.0);
         child.kill().await.unwrap();
+    }
+
+    /// What Ollama does: the server asks for a higher class for the process
+    /// that runs the model.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_cannot_raise_the_processes_it_starts() {
+        use std::os::windows::process::CommandExt;
+        let script = "ping -n 2 127.0.0.1 >nul & start /b /wait /abovenormal powershell \
+                      -NoProfile -Command (Get-Process -Id $PID).PriorityClass";
+        let run = |held: bool| {
+            let server = std::process::Command::new("cmd")
+                .raw_arg(format!("/c {script}"))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            if held {
+                keep_below_normal(&server);
+            }
+            let out = server.wait_with_output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(run(false), "AboveNormal");
+        assert_eq!(run(true), "BelowNormal");
     }
 
     /// Dropping the wait (a cancel, an error elsewhere) must not leave a

@@ -11,7 +11,11 @@ tracing.workspace = true
 # Priority of a running sidecar while a recording is on. Same versions the
 # rest of the workspace already builds.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_System_Threading"] }
+windows = { version = "0.62", features = [
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

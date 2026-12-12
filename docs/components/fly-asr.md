@@ -109,7 +109,7 @@ None stored. `GroqEngine.api_key` comes from the caller: the app reads keychain 
   - A resumed run never mixes batches from a different engine or model.
   - Writes go to a tmp file that is then renamed. This is the response to the 586-minute import that re-decoded three times.
 - **No prompt biasing.** The pipeline passes `prompt: None` and `max_context: Some(0)`. Do not synthesize a prompt in Groq.
-- **Decoding never outranks capture.** Both sidecars run below normal priority on Windows.
+- **Decoding never outranks capture.** Both sidecars run below normal priority on Windows, and at nice 10 elsewhere when started by the pipeline (`fly_sidecar::output`).
 - **Parakeet is opt-in and English only.** `parakeet-cli` has no language flag, so other languages and auto-detect stay on whisper (`pipeline::wants_parakeet`). A missing CLI or model falls back to whisper.
 
 ## Tests
