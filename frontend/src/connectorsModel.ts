@@ -333,7 +333,7 @@ export function validateCustom(
   checkName(name, errors);
 
   const url = d.url.trim();
-  let parsed: URL | null = null;
+  let parsed: URL | null;
   try {
     parsed = new URL(url);
   } catch {

@@ -591,7 +591,7 @@ function importTranscribe(order: string[]) {
   // ends (the backend tries it three times first; the mock skips to the
   // end); the queue stays started
   if (mockFlag("fotwMockImportPipelineFail") === "1") {
-    at((t += 1200), () => {
+    at(t + 1200, () => {
       mockImportRunning = false;
       mockPipelineFailures[IMPORT_MEETING_ID] = MOCK_PIPELINE_FAILURE;
       pipe("error", null, true, MOCK_PIPELINE_FAILURE);
@@ -601,7 +601,7 @@ function importTranscribe(order: string[]) {
   at((t += 1200), () => pipe("aligning"));
   at((t += 600), () => pipe("saving"));
   at((t += 500), () => pipe("polishing"));
-  at((t += 1200), () => {
+  at(t + 1200, () => {
     mockImportDone = true;
     mockImportRunning = false;
     pipe("done", null, true);
@@ -631,7 +631,7 @@ function mockImportRetry() {
   for (const stage of ["starting", "diarizing", "aligning", "saving"]) {
     at((t += 500), () => pipe(stage));
   }
-  at((t += 500), () => {
+  at(t + 500, () => {
     mockImportDone = true;
     mockImportRunning = false;
     pipe("done", true);
