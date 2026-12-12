@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! FOTW_OLLAMA_ISSUES_MODELS=qwen3.5:9b,gemma4:12b-it-qat FOTW_OLLAMA_ISSUES_RUNS=5 \
-//!   cargo test -p fly-app --test ollama_issues -- --ignored --nocapture
+//!   cargo test -p fly-app --features harnesses --test ollama_issues -- --ignored --nocapture
 //! ```
 //! The result lands in `<FOTW_ASK_LIVE_OUT or temp>/ollama-issues.json`.
 

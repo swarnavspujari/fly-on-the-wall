@@ -6,7 +6,7 @@
 //! falling back to a stub session on machines without audio devices.
 //!
 //! Run locally with:
-//!   cargo test -p fly-app --test scheduling_e2e -- --ignored --nocapture
+//!   cargo test -p fly-app --features harnesses --test scheduling_e2e -- --ignored --nocapture
 
 use std::sync::Arc;
 

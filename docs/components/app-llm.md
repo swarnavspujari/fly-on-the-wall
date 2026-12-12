@@ -200,7 +200,7 @@ Background AI pass after every successful transcription (queued in `ai_queue`, r
 - The refusal-string contract with `askModel.ts` and `devMock.ts` is kept by hand-copied literals on both sides; a wording change in Rust breaks Ask's "Review and allow" with all tests green.
 
 ## Changing it safely
-- Run `cargo test -p fly-app` (unit + `enhance_flow`, `polish_flow`). Prompt or profile changes: also run `llm_bench` and `anthropic_live` locally with `--ignored` (see their file headers). CI never runs them.
+- Run `cargo test -p fly-app` (unit + `enhance_flow`, `polish_flow`). Prompt or profile changes: also run `llm_bench` and `anthropic_live` locally with `--features harnesses` and `--ignored` (see their file headers). CI never runs their ignored tests.
 - Never construct a provider outside `build_provider`. A new LLM feature (including the agentic Ask) takes a `DataScope` and calls `ensure_provider_ready` + `build_provider`. Pick `Note` when content spans a note's meetings and `Meeting` for one transcript.
 - Changing a refusal string: update `askModel.ts` `describeAskError`, `devMock.ts` `MOCK_ASK_ERRORS`, `askModel.test.ts`, `AskPanel.test.tsx` and the Rust test `missing_consent_says_what_to_do_in_plain_words` together.
 - New command: register in `lib.rs`, add to `api.ts`, mirror in `devMock.ts` (spec §2 item 4), and add a row here.

@@ -35,7 +35,7 @@
 //! real `%APPDATA%\FlyOnTheWall` is never read or written).
 //!
 //! ```text
-//! cargo test -p fly-app --release --test contention_bench -- --ignored --nocapture
+//! cargo test -p fly-app --release --features harnesses --test contention_bench -- --ignored --nocapture
 //! ```
 //! Environment:
 //! - `FOTW_BENCH_SECS`   recording length, default 600

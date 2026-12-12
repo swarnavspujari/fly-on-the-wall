@@ -89,7 +89,7 @@ None.
 - No DER threshold is asserted anywhere. `accuracy_harness` writes DER to JSON (committed baselines under `docs/data/diarization/` change as a git diff), and `pipeline_e2e` asserts "exactly 2 speakers" on a 27 s TTS fixture, which is ignored in CI.
 
 ## Changing it safely
-- Run `cargo test -p fly-diarize`. Re-measure with `src-tauri/tests/accuracy_harness.rs` (diarize-only mode, `FLYONTHEWALL_HARNESS_DIARIZE_WAV` + `FLYONTHEWALL_HARNESS_BASE_JSON` + `FLYONTHEWALL_HARNESS_RESULTS_JSON`) and diff the committed baselines in `docs/data/diarization/`.
+- Run `cargo test -p fly-diarize`. Re-measure with `src-tauri/tests/accuracy_harness.rs` (`--features harnesses`; diarize-only mode, `FLYONTHEWALL_HARNESS_DIARIZE_WAV` + `FLYONTHEWALL_HARNESS_BASE_JSON` + `FLYONTHEWALL_HARNESS_RESULTS_JSON`) and diff the committed baselines in `docs/data/diarization/`.
 - Changing `VbxParams` defaults, `VBX_INIT_THRESHOLD`, the dust constants or the 0.95 default changes shipped accuracy. Update docs/BENCHMARKS.md together with the code.
 - Keep the forced-count path free of VBx, and keep the CLI from passing both `num-clusters` and a threshold.
 - Changing the embedding model means changing both the sidecar input and the in-process embedder; the model registry lives in `src-tauri/src/models.rs` ([app-models-gpu](app-models-gpu.md)).

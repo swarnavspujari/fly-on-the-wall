@@ -30,11 +30,13 @@ ignore = [
   # until the upstream Tauri bundler/plist chain moves to a patched quick-xml.
   { id = "RUSTSEC-2026-0194", reason = "quick-xml via build-time plist only; awaiting upstream bump" },
   { id = "RUSTSEC-2026-0195", reason = "quick-xml via build-time plist only; awaiting upstream bump" },
-  # chrono is flagged unmaintained (all versions; the advisory recommends jiff
-  # or time). It is a direct dependency of fly-app only, used for local
-  # date/time handling, not a vulnerability notice. A migration is its own
-  # change; re-check by 2027-04-30.
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice, no vulnerability; fly-app date handling only, migration to jiff/time pending" },
+  # RUSTSEC-2026-0543: chrono is unmaintained (all versions, no vulnerability).
+  # It is a direct dependency of fly-app only, for local date/time handling.
+  # Replacement: jiff (the advisory's first suggestion; the time crate is the
+  # other). Drop this ignore in the change that moves fly-app off chrono, and
+  # revisit it by 2027-04-30 at the latest, or sooner if a chrono advisory with
+  # an actual vulnerability appears (that one is not covered by this entry).
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice, no vulnerability; replace with jiff, revisit by 2027-04-30" },
   # RUSTSEC-2024-0429 (glib < 0.20, "unsound", GHSA-wrw7-89jp-8q8g) needs no
   # entry: it's an informational unsound notice on a transitive crate, so
   # `unsound = "workspace"` above already leaves it out. Reviewed 2026-10-28:

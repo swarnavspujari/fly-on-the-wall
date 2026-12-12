@@ -162,4 +162,4 @@ Skipped files (no audio track, already shrunk, already compact, a failed check, 
 - Changing `mix::write_mixdown` / `write_playback_mix` / `resample_linear` / `read_wav_mono` changes what "regenerates bit-identically" means: update `derive.rs` in the same PR (its tests compare the two), and remember already-compressed meetings regenerate with the new code.
 - What makes background work step aside lives in one place, `AppState::background_yield_reason()` (shared with the embedding worker); change it there, not here. `paused_for` maps its reasons to the words Settings shows.
 - Keep the lock order (see Invariants): anything new in `may_commit` or `blocked` runs under the storage lock.
-- Run `cargo test -p fly-audio -p fly-storage`, `cargo test -p fly-app --test compress_recordings`, and with artifacts installed `cargo test -p fly-app --test compress_e2e -- --ignored --nocapture`.
+- Run `cargo test -p fly-audio -p fly-storage`, `cargo test -p fly-app --test compress_recordings`, and with artifacts installed `cargo test -p fly-app --features harnesses --test compress_e2e -- --ignored --nocapture`.

@@ -192,7 +192,7 @@ A GPU tier failure pins that model to CPU for later meetings. A cloud failure ne
 - `asr.language` has no writer.
 
 ## Changing it safely
-- Run `cargo test -p fly-app` (unit + `scheduling.rs`). With artifacts installed, also run the ignored `pipeline_e2e`, `rediarize_e2e` and `scheduling_e2e` (`-- --ignored --nocapture`).
+- Run `cargo test -p fly-app` (unit + `scheduling.rs`). With artifacts installed, also run the ignored `pipeline_e2e`, `rediarize_e2e` and `scheduling_e2e` (`--features harnesses --test <name> -- --ignored --nocapture`).
 - **Stage names and detail strings are a contract.** `App.tsx`, `ImportQueue.tsx`, `importProgress.ts` (`parseTranscribingDetail`) and `devMock.ts` all match on them. Rename nothing (especially `waiting`, `polishing`, `cancelled`) without updating all four.
 - **Error classification is by substring.** `REJECTED_MARKER`, `CANCELLED_MARKER`, `ERR_NO_RECORDING_FILES`, `models::{ENGINE_MISSING_MARKER, DOWNLOAD_FAILED_MARKER}` (`scheduler.rs:77-89`). Keep them in the real messages.
 - **A new command** needs the `lib.rs` registration, an `api.ts` wrapper and a `devMock.ts` case (spec §2 item 4). Known devMock drift: `pipeline_stage` always returns `null`; `transcribe_meeting` emits no `waiting` (except for the mock import); `re_diarize_meeting` emits no stages or terminal event; Cancel during a mock run emits nothing.
