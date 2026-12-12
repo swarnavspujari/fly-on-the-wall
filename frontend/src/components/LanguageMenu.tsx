@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { CSSProperties } from "react";
+import type { CSSProperties, Ref } from "react";
 import { ChevronDown, Languages } from "lucide-react";
 import { api } from "../api";
 import {
@@ -159,6 +159,7 @@ export function LanguageChip({
   hasTranscript,
   choice,
   onPick,
+  menuRef,
 }: {
   className: string;
   info: LanguageInfo;
@@ -167,6 +168,7 @@ export function LanguageChip({
   choice: LanguageChoice;
   /** Picked by hand, and not what it was. */
   onPick: (value: string) => void;
+  menuRef?: Ref<HTMLSelectElement>;
 }) {
   // A transcript from before meetings had a language: nobody knows which.
   const shown = saved ?? (hasTranscript ? null : info.fallback);
@@ -181,7 +183,11 @@ export function LanguageChip({
     if (value && value !== shown) onPick(value);
   };
   const value = held ?? shown ?? "";
-  const label = value ? languageLabel(info.options, value) : "Language";
+  const label = value
+    ? languageLabel(info.options, value)
+    : choice === "fixed"
+      ? "Language not known"
+      : "Language";
   const face = (
     <>
       <Languages size={13} strokeWidth={1.75} style={{ color: "var(--text-3)" }} /> {label}
@@ -195,6 +201,9 @@ export function LanguageChip({
         data-testid="language-chip"
       >
         {face}
+        <span className="sr-only">
+          (spoken language; the audio was deleted, so it can&apos;t be changed)
+        </span>
       </span>
     );
   }
@@ -214,6 +223,7 @@ export function LanguageChip({
         style={{ color: "var(--text-3)" }}
       />
       <select
+        ref={menuRef}
         value={value}
         aria-label="Spoken language"
         onMouseDown={() => (lastKey.current = null)}

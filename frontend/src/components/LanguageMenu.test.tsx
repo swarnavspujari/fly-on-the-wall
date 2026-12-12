@@ -68,7 +68,7 @@ afterEach(async () => {
 });
 
 async function openNote(
-  over: { transcript?: Transcript | null; stage?: string | null } = {},
+  over: { transcript?: Transcript | null; stage?: string | null; error?: string | null } = {},
 ): Promise<{ onTranscribeIn: ReturnType<typeof vi.fn>; onError: ReturnType<typeof vi.fn> }> {
   const onTranscribeIn = vi.fn();
   const onError = vi.fn();
@@ -84,7 +84,7 @@ async function openNote(
           cleanedTranscript={null}
           pipeStage={over.stage ?? null}
           pipeDetail={null}
-          pipelineError={null}
+          pipelineError={over.error ?? null}
           modelProgress={null}
           engine={null}
           engineInstalling={false}
@@ -247,6 +247,28 @@ describe("the language chip", () => {
     expect(onTranscribeIn).toHaveBeenCalledWith("en");
   });
 
+  it("says which language a failed re-run was in, and tries that one next", async () => {
+    await api.setMeetingLanguage("ml", "en");
+    await openNote({ transcript });
+    await choose(menu(), "hi-en");
+    await act(async () => button("Re-run transcription").click());
+    await openNote({ transcript, stage: "transcribing" });
+    await openNote({ transcript, error: "model download failed: offline" });
+    const view = [...host.querySelectorAll("button")].find((b) => b.textContent === "Transcript")!;
+    await act(async () => view.click());
+    // the chip is the old transcript's; the failure names the other one
+    expect(chip().textContent).toContain("English");
+    expect(host.textContent).toContain("Re-transcription in Hindi + English failed");
+    const again = [...host.querySelectorAll("button")].find((b) => b.textContent === "Try again")!;
+    await act(async () => again.click());
+    expect(dialog()!.querySelector("select")!.value).toBe("hi-en");
+    await act(async () => button("Cancel").click());
+    // a later failure of something else doesn't name it
+    await openNote({ transcript });
+    await openNote({ transcript, error: "boom" });
+    expect(host.textContent).toContain("Re-transcription failed");
+  });
+
   it("doesn't claim a language for a transcript from before it was recorded", async () => {
     await openNote({ transcript });
     expect(chip().textContent).toMatch(/^ *Language/);
@@ -262,6 +284,8 @@ describe("the language chip", () => {
     await openNote({ transcript });
     expect(chip().querySelector("select")).toBeNull();
     expect(chip().title).toContain("The audio was deleted");
+    expect(chip().textContent).toContain("Language not known");
+    expect(chip().textContent).toContain("can't be changed");
   });
 });
 

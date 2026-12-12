@@ -9,7 +9,7 @@ export interface GpuOffNotice {
   dismiss: () => void;
 }
 
-/** The "made on the CPU for now" notice. The backend keeps the reason and
+/** The "not using the graphics card" notice. The backend keeps the reason and
  *  whether it was dismissed (gpu.rs `off_notice`); it is asked at launch and
  *  each time a transcription has settled what it runs on. */
 export function useGpuOffNotice(): GpuOffNotice {

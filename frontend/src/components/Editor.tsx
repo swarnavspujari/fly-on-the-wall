@@ -16,7 +16,7 @@ import type {
   Template,
   Transcript,
 } from "../types";
-import { languageChoice } from "../languageModel";
+import { languageChoice, languageLabel } from "../languageModel";
 import {
   AudioWaveform,
   Calendar,
@@ -1173,11 +1173,22 @@ export default function Editor({
     stage: pipeStage,
     audioDeleted,
   });
+  // The language the last re-run was asked for. If it fails, the chip is back
+  // to the old transcript's, so the failure and the next try name this one.
+  const [asked, setAsked] = useState<{ meetingId: string; language: string } | null>(null);
+  useEffect(() => {
+    if (!running && !pipelineError) setAsked(null);
+  }, [running, pipelineError]);
+  const failedIn =
+    pipelineError && transcribed && asked?.meetingId === meeting?.id
+      ? (asked?.language ?? null)
+      : null;
+  const languageMenuRef = useRef<HTMLSelectElement>(null);
   // The re-run dialog, for the meeting it was opened on.
   const [rerun, setRerun] = useState<{ meetingId: string; language: string } | null>(null);
   const askRerun = (value?: string) => {
     if (!meeting || !language) return;
-    const initial = value ?? language.saved ?? language.info.fallback;
+    const initial = value ?? failedIn ?? language.saved ?? language.info.fallback;
     setRerun({ meetingId: meeting.id, language: initial });
   };
   const pickLanguage = (value: string) => {
@@ -1670,6 +1681,7 @@ export default function Editor({
                     hasTranscript={transcribed}
                     choice={choice}
                     onPick={pickLanguage}
+                    menuRef={languageMenuRef}
                   />
                 )
               }
@@ -1783,6 +1795,7 @@ export default function Editor({
                   engineInstalling={engineInstalling}
                   highlightIds={highlightIds}
                   onTranscribe={onTranscribe}
+                  failedIn={failedIn && language && languageLabel(language.info.options, failedIn)}
                   onRerun={() => askRerun()}
                   onInstallEngine={onInstallEngine}
                   onOpenSettings={onOpenSettings}
@@ -1898,7 +1911,12 @@ export default function Editor({
           onClose={() => setRerun(null)}
           onConfirm={(value) => {
             setRerun(null);
+            setAsked({ meetingId: rerun.meetingId, language: value });
             onTranscribeIn?.(value);
+            // "Re-run transcription" is gone while it runs: don't lose focus
+            requestAnimationFrame(() => {
+              if (document.activeElement === document.body) languageMenuRef.current?.focus();
+            });
           }}
         />
       )}
