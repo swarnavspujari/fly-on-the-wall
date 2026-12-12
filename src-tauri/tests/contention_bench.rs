@@ -110,14 +110,14 @@ fn stats(mut v: Vec<f64>) -> Value {
 }
 
 fn machine() -> Value {
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo");
     sys.refresh_memory();
     sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
     json!({
         "cpu": sys.cpus().first().map(|c| c.brand().trim().to_string()),
         "logical_cpus": sys.cpus().len(),
         "ram_gb": (sys.total_memory() as f64 / 1024f64.powi(3) * 10.0).round() / 10.0,
-        "os": sysinfo::System::long_os_version(),
+        "os": sysinfo::System::long_os_version().ok(),
     })
 }
 
@@ -289,7 +289,7 @@ fn stop_own_children() {
     let Ok(me) = sysinfo::get_current_pid() else {
         return;
     };
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo");
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for (pid, proc_) in sys.processes() {
         if proc_.parent() == Some(me) {
@@ -693,7 +693,7 @@ fn contention_bench() {
     {
         let shared = shared.clone();
         threads.push(std::thread::spawn(move || {
-            let mut sys = sysinfo::System::new();
+            let mut sys = sysinfo::System::new().expect("sysinfo");
             sys.refresh_cpu_usage();
             while !shared.stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_secs(2));

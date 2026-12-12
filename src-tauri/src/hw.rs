@@ -41,11 +41,19 @@ pub fn detect_and_cache(storage: &fly_storage::Storage) -> HwInfo {
 }
 
 pub fn detect() -> HwInfo {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
-    let ram_gb = sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
-    let cpu_cores = sys.cpus().len().max(1);
+    // sysinfo 0.40 constructors can fail; read as "couldn't tell" (0 GB, one
+    // core), the same as a successful read that reports nothing.
+    let (ram_gb, cpu_cores) = match sysinfo::System::new() {
+        Ok(mut sys) => {
+            sys.refresh_memory();
+            sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
+            (
+                sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0,
+                sys.cpus().len().max(1),
+            )
+        }
+        Err(_) => (0.0, 1),
+    };
 
     // NVIDIA first (nvidia-smi also reports VRAM, which drives the tier
     // recommendation); otherwise fall back to a vendor-neutral name so

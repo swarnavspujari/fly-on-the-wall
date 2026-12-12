@@ -1248,6 +1248,20 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// Downloads are accepted only when `hex::encode(hasher.finalize())`
+    /// equals the pinned string; check that exact recipe (streamed in
+    /// chunks, lowercase hex) against the FIPS 180 test vector for "abc".
+    #[test]
+    fn download_digest_encoding_matches_a_known_vector() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"a");
+        hasher.update(b"bc");
+        assert_eq!(
+            hex::encode(hasher.finalize()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     /// A tar stream holding `inner/dir/probe.txt`, mirroring the nested
     /// layout of the real artifacts (archive root dir + probe file below it).
     fn tar_bytes() -> Vec<u8> {
