@@ -13,7 +13,9 @@
 
 mod background;
 
-pub use background::{lower_this_thread, output, step_aside, with_step_aside, StepAside};
+pub use background::{
+    keep_below_normal, lower_this_thread, output, step_aside, with_step_aside, StepAside,
+};
 
 use std::path::{Component, Path, PathBuf};
 

@@ -134,14 +134,14 @@ pub async fn ensure_running(state: &AppState) -> Result<(), String> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, which the
-                // model runners it starts inherit: a model answering must not
-                // slow down the app in use, or a call.
-                cmd.creation_flags(0x0800_0000 | 0x0000_4000);
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
             }
             let child = cmd
                 .spawn()
                 .map_err(|e| format!("could not start Ollama ({}): {e}", exe.display()))?;
+            // a model answering must not slow down the app in use, or a call
+            fly_sidecar::keep_below_normal(&child);
             tracing::info!(exe = %exe.display(), "started managed `ollama serve`");
             *guard = Some(child);
         }

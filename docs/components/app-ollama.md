@@ -81,7 +81,7 @@ devMock mirrors the three model commands too, on the shared `localModels.table.j
 ### External processes
 | Process | When | Notes |
 |---|---|---|
-| `<data_dir>/bin/ollama/ollama[.exe] serve`, or `ollama serve` from PATH | `ensure_running` when nothing answers at `http://localhost:11434` and no custom URL is set (`ollama.rs:94-122`) | stdio nulled; `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS` on Windows; only `OLLAMA_MODELS` is set, the rest of the environment (for example a global `OLLAMA_HOST`) is inherited (inferred risk: a different bind address or port makes the 30 s wait fail) |
+| `<data_dir>/bin/ollama/ollama[.exe] serve`, or `ollama serve` from PATH | `ensure_running` when nothing answers at `http://localhost:11434` and no custom URL is set (`ollama.rs:94-122`) | stdio nulled; `CREATE_NO_WINDOW` on Windows; held below normal priority with everything it starts (`fly_sidecar::keep_below_normal`, a job object on Windows, because Ollama asks for above normal for its model process); only `OLLAMA_MODELS` is set, the rest of the environment (for example a global `OLLAMA_HOST`) is inherited (inferred risk: a different bind address or port makes the 30 s wait fail) |
 
 Lifecycle: the `Child` sits in `AppState.ollama`. `shutdown` kills and waits it on `RunEvent::Exit` (`lib.rs:202-211`). A child that died is reaped and respawned on the next `ensure_running` (`ollama.rs:97-102`). There is no Job Object (Windows), process group or parent-death signal, so the child **survives** any exit that skips `RunEvent::Exit`:
 - a crash, Task Manager kill or power loss;
