@@ -54,6 +54,10 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Held at checkout v4: v7 refuses to check out a fork PR head under
+      # pull_request_target unless allow-unsafe-pr-checkout is set, which would
+      # make this lock check fail on every fork PR. Moving it is the owner's
+      # call (this check never runs PR code, see the header).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}

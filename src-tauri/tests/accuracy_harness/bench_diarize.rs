@@ -7,7 +7,7 @@
 //!   FLYONTHEWALL_HARNESS_BASE_VARIANT=parakeet-cpu      # whose kept words
 //!   FLYONTHEWALL_HARNESS_BENCH_DIR=path\outside\repo    # NeMo-Speech.cpp + GGUFs
 //!   FLYONTHEWALL_HARNESS_GPU=1                          # Vulkan for NeMo-Speech.cpp
-//!     cargo test -p fly-app --release --test accuracy_harness -- --ignored --nocapture
+//!     cargo test -p fly-app --release --features harnesses --test accuracy_harness -- --ignored --nocapture
 //!
 //! Arms:
 //! - `sherpa`         the shipped engine: sherpa-onnx segmentation + CAM++ +

@@ -126,6 +126,12 @@ impl ChannelStats {
         }
     }
 
+    /// Was sound heard at or after `at_ms` (recording time)?
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn heard_since(&self, at_ms: u64) -> bool {
+        self.last_audible_at_ms.load(Ordering::Relaxed) > at_ms
+    }
+
     pub(crate) fn lost_frames(&self) -> u64 {
         self.lost.load(Ordering::Relaxed) + self.overflow.load(Ordering::Relaxed)
     }

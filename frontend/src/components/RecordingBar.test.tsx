@@ -14,7 +14,7 @@ import RecordingBar from "./RecordingBar";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const MUTED =
-  "System output is muted — the other participants' audio will record as silence. Unmute your speakers.";
+  "System output is muted — the other participants' audio may record as silence. Unmute your speakers.";
 const MACOS =
   "System audio is playing but its capture is recording only silence — macOS is blocking system-audio capture for this build. Open System Settings → Privacy & Security → Screen & System Audio Recording and allow Fly on the Wall.";
 

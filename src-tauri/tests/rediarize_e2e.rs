@@ -8,7 +8,7 @@
 //!
 //! Heavy + needs artifacts on disk, so it is `#[ignore]` for plain
 //! `cargo test`. Run locally with:
-//!   cargo test -p fly-app --test rediarize_e2e -- --ignored --nocapture
+//!   cargo test -p fly-app --features harnesses --test rediarize_e2e -- --ignored --nocapture
 
 use fly_app_lib::pipeline;
 use fly_app_lib::state::AppState;

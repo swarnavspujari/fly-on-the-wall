@@ -54,10 +54,10 @@ tracing = "0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 # keyring 3.x: platform stores built in (v4 splits them into separate crates)
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
-dirs = "6"
+dirs = "7"
 reqwest = { version = "0.13", features = ["json", "form", "stream", "multipart"] }
 futures-util = "0.3"
-sha2 = "0.10"
+sha2 = "0.11"
 cpal = "0.18"
 hound = "3.5"
 # Lossless recording storage (fly-audio `flac.rs`): a pure-Rust FLAC encoder,
@@ -65,7 +65,7 @@ hound = "3.5"
 # before the WAV it replaces is deleted. md-5 checks the STREAMINFO digest.
 flacenc = { version = "0.5", default-features = false }
 claxon = "0.4"
-md-5 = "0.10"
+md-5 = "0.11"
 # in-process archive extraction (src-tauri models.rs): Windows' bundled bsdtar
 # can't open .tar.bz2 without an external bzip2 on PATH, which clean machines
 # lack. zip 9 (RUSTSEC-2026-0367/0368/0369/0429 are fixed there).

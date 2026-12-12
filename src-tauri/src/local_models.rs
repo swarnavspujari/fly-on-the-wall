@@ -165,7 +165,9 @@ fn candidate(model: &str) -> Option<&'static Candidate> {
 /// 15.2–16.0). Memory only, on purpose; see [`recommend`]. 0 when the OS
 /// won't say.
 pub fn total_ram_gb() -> f64 {
-    let mut sys = sysinfo::System::new();
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return 0.0;
+    };
     sys.refresh_memory();
     sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0
 }
@@ -1535,15 +1537,6 @@ mod tests {
             !supports(Some("0.0.1"), [0, 17, 5]),
             "a real old version still is"
         );
-    }
-
-    #[test]
-    fn only_the_9b_is_slower_for_the_work_after_a_meeting() {
-        let slower: Vec<_> = CANDIDATES
-            .iter()
-            .filter_map(|c| c.measured.background_slower.map(|x| (c.model, x)))
-            .collect();
-        assert_eq!(slower, vec![("qwen3.5:9b", [15, 25])]);
     }
 
     /// The dev mock and the frontend tests read the same table

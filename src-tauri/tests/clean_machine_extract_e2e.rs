@@ -8,7 +8,7 @@
 //! pass proves the download → in-process extract → diarize path end to end.
 //!
 //! Run locally with:
-//!   cargo test -p fly-app --test clean_machine_extract_e2e -- --ignored --nocapture
+//!   cargo test -p fly-app --features harnesses --test clean_machine_extract_e2e -- --ignored --nocapture
 
 use std::sync::Arc;
 

@@ -459,9 +459,8 @@ fn under_mount(path: &Path, mount: &Path) -> bool {
 /// Free bytes on the disk holding `path` (the longest matching mount
 /// point). `None` when it can't be told; the job then doesn't wait for it.
 pub fn free_space(path: &Path) -> Option<u64> {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
-        .list()
         .iter()
         .filter(|d| under_mount(path, d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())

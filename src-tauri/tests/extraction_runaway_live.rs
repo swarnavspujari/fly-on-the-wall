@@ -1,7 +1,7 @@
 //! Live check of the local-model runaway guard against a real Ollama.
 //! `#[ignore]`d: needs Ollama with `llama3.1` (nothing else touched).
 //!
-//!   cargo test -p fly-app --test extraction_runaway_live -- --ignored --nocapture
+//!   cargo test -p fly-app --features harnesses --test extraction_runaway_live -- --ignored --nocapture
 //!
 //! llama3.1 at temperature 0 with the extraction grammar sometimes falls into
 //! a loop: the same two action items, again and again, the array never
