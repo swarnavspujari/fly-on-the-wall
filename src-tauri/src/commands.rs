@@ -849,3 +849,79 @@ mod delete_guard_tests {
         assert!(allowed("n1", None).is_ok());
     }
 }
+
+#[cfg(test)]
+mod attachment_guard_tests {
+    use super::is_executable_attachment as exec;
+    use std::path::Path;
+
+    fn blocked(name: &str) -> bool {
+        exec(Path::new(&format!("attachments/n1/{name}")))
+    }
+
+    #[test]
+    fn programs_and_scripts_are_blocked() {
+        for name in [
+            "setup.exe",
+            "run.bat",
+            "run.cmd",
+            "script.ps1",
+            "macro.vbs",
+            "tool.msi",
+            "link.lnk",
+            "page.hta",
+            "Thing.app",
+            "go.command",
+            "run.sh",
+            "lib.dll",
+            "x.appref-ms",
+            "x.settingcontent-ms",
+        ] {
+            assert!(blocked(name), "{name} must not be opened");
+        }
+    }
+
+    #[test]
+    fn the_case_of_the_extension_does_not_matter() {
+        for name in ["SETUP.EXE", "Run.Bat", "script.Ps1", "Thing.APP", "x.ScR"] {
+            assert!(blocked(name), "{name} must not be opened");
+        }
+    }
+
+    #[test]
+    fn only_the_last_extension_counts() {
+        // a document name in front of a program extension is still a program
+        for name in [
+            "invoice.pdf.exe",
+            "notes.txt.bat",
+            "photo.jpg.ps1",
+            "a.b.c.sh",
+        ] {
+            assert!(blocked(name), "{name} must not be opened");
+        }
+        // and a program name in front of a document extension is a document
+        for name in ["setup.exe.txt", "run.bat.pdf", "x.sh.md"] {
+            assert!(!blocked(name), "{name} is a document");
+        }
+    }
+
+    #[test]
+    fn documents_media_and_extensionless_files_open_normally() {
+        for name in [
+            "minutes.pdf",
+            "photo.JPG",
+            "clip.mp4",
+            "sheet.xlsx",
+            "notes.md",
+            "README",
+            "archive.tar.gz",
+        ] {
+            assert!(!blocked(name), "{name} is not a program");
+        }
+        // a program-looking directory name doesn't taint the file inside it
+        assert!(!exec(Path::new("attachments/n1/tools.exe/readme.txt")));
+        // no file name at all
+        assert!(!exec(Path::new("")));
+        assert!(!exec(Path::new("attachments/n1/..")));
+    }
+}
