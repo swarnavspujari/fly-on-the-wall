@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use fly_asr::TranscriptionEngine;
 use tauri::{Emitter, Manager};
 
-use crate::caption_guard::{CaptionGuard, Reading};
+use crate::caption_guard::{CaptionGuard, CpuSignal, Reading};
 use crate::models;
 use crate::state::AppState;
 
@@ -301,6 +301,7 @@ fn recording_now(state: &AppState, meeting_id: &str) -> Option<(bool, u64)> {
 struct Watch {
     /// `None` where the OS won't say: then only lost audio pauses captions.
     cpu: Option<sysinfo::System>,
+    signal: CpuSignal,
     guard: CaptionGuard,
     looked: Instant,
 }
@@ -314,6 +315,7 @@ impl Watch {
         }
         Self {
             cpu,
+            signal: CpuSignal::default(),
             guard: CaptionGuard::default(),
             looked: Instant::now(),
         }
@@ -323,13 +325,14 @@ impl Watch {
     /// and the processor. `None` once the recording is over.
     fn look(&mut self, state: &AppState, meeting_id: &str) -> Option<State> {
         let (_, lost_ms) = recording_now(state, meeting_id)?;
-        let cpu_pct = self.cpu.as_mut().map_or(0.0, |cpu| {
+        let over = std::mem::replace(&mut self.looked, Instant::now()).elapsed();
+        let cpu_pct = self.cpu.as_mut().map(|cpu| {
             cpu.refresh_cpu_usage();
             cpu.global_cpu_usage()
         });
         let busy = self.guard.update(Reading {
-            over: std::mem::replace(&mut self.looked, Instant::now()).elapsed(),
-            cpu_pct,
+            over,
+            cpu_pct: self.signal.take(over, cpu_pct),
             lost_ms,
         });
         Some(match (enabled(state), busy) {
@@ -393,7 +396,8 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
         .join(fly_storage::scratch::LIVE_TMP_DIR);
     let mut captioner = LiveCaptioner::new(&out_dir, tmp_dir);
     let mut watch = Watch::new();
-    let mut now = State::Ready;
+    // what captions were last told to do: nothing yet
+    let mut now: Option<State> = None;
     let mut ready_engine = None;
 
     // Chunk failures across both channels, reset by any success. Engine
@@ -405,29 +409,34 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
     // which flips the status back to ready).
     let mut consecutive_failures: u32 = 0;
 
-    if enabled(&state) {
-        match engine(&app).await {
-            Ok(e) => ready_engine = Some(e),
-            Err(e) => return tell(State::Unavailable, e),
-        }
-        tell(State::Ready, String::new());
-    }
-
     while !stop.load(Ordering::Relaxed) {
         let Some(next) = watch.look(&state, &meeting_id) else {
             break; // recording ended
         };
-        if next != now {
+        if now != Some(next) {
             tracing::info!(from = ?now, to = ?next, "live captions");
-            if next == State::Ready {
-                if ready_engine.is_none() {
-                    // turned on for the first time in this recording
-                    match engine(&app).await {
-                        Ok(e) => ready_engine = Some(e),
-                        Err(e) => return tell(State::Unavailable, e),
-                    }
+            let coming_back = now.replace(next).is_some();
+            // An engine that can't be had is asked for again the next time
+            // captions start: after a pause, or turned off and on.
+            let mut no_engine = None;
+            if next == State::Ready && ready_engine.is_none() {
+                match engine(&app).await {
+                    Ok(e) => ready_engine = Some(e),
+                    Err(e) => no_engine = Some(e),
                 }
-                if let Some((start_ms, end_ms)) = captioner.skip_to_now() {
+            }
+            match no_engine {
+                Some(why) => tell(State::Unavailable, why),
+                None => tell(next, String::new()),
+            }
+            if next == State::Ready && ready_engine.is_some() {
+                consecutive_failures = 0;
+                let missed = if coming_back {
+                    captioner.skip_to_now()
+                } else {
+                    None
+                };
+                if let Some((start_ms, end_ms)) = missed {
                     let _ = app.emit(
                         "live:gap",
                         LiveGap {
@@ -437,15 +446,14 @@ async fn run(app: tauri::AppHandle, meeting_id: String, out_dir: PathBuf, stop: 
                         },
                     );
                 }
-                consecutive_failures = 0;
             }
-            tell(next, String::new());
-            now = next;
         }
-        tokio::time::sleep(if now == State::Ready { TICK } else { LOOK }).await;
+        let listening = next == State::Ready && ready_engine.is_some();
+        tokio::time::sleep(if listening { TICK } else { LOOK }).await;
         // Paused by the user → nothing new is being written; skip cheaply.
         let recording = recording_now(&state, &meeting_id);
-        let (State::Ready, Some((false, _)), Some(engine)) = (now, recording, &ready_engine) else {
+        let (State::Ready, Some((false, _)), Some(engine)) = (next, recording, &ready_engine)
+        else {
             continue;
         };
         if stop.load(Ordering::Relaxed) {

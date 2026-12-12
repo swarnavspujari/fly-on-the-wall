@@ -28,7 +28,10 @@ export function bannerText(
     case "paused":
       return {
         title: "Captions paused: this computer is busy.",
-        text: `${audioTrouble ? "" : "You're still recording. "}The full transcript will cover everything.`,
+        // (not "everything" when some of the audio is gone)
+        text: audioTrouble
+          ? "The full transcript will have everything that was recorded."
+          : "You're still recording. The full transcript will cover everything.",
       };
     default:
       return {

@@ -32,6 +32,7 @@ The full-window Settings overlay: eight sections (Recording, Transcripts, Ask an
 |---|---|---|---|---|
 | Recording | Microphone | `set_app_setting("capture.mic_device_id")` | none (rejection unhandled) | `SettingsModal.tsx:1379-1395` |
 | Recording | Transcribe when I stop | `set_asr_settings` (saved snapshot + `auto_transcribe`; the draft stays unsaved) | disabled while any ASR write runs | `:477-492`, `:1403-1408` |
+| Recording | Live captions | `set_app_setting("live.enabled")` | none | `LiveCaptionsRow.tsx` |
 | Recording | Remind me to tell people | `set_app_setting("ui.recording.remind_notice")` | none | `RemindNoticeRow.tsx:26-33` |
 | Transcripts | Quality, Made on, Groq API key, Model, Maximum quality, Transcription hardware | draft only, then the save bar (or the close prompt's Save) → one `set_asr_settings` (Groq key to the keychain only when typed) | Discard / Keep editing / Save prompt on close | `:1517-1554`, `:1451-1504`, `:907-930`, `:496-517`, `:2259-2320` |
 | Transcripts | Test again (GPU) | `retest_gpu` | none | `testGpuAgain`; the row's texts and menu are `settingsModel.ts` `hardwareRow` |
@@ -85,6 +86,7 @@ Read on open: `get_asr_settings`, `get_llm_settings`, `ollama_status`, `local_mo
 | Key (or prefix) | Read / write | Webview-settable? (`is_webview_writable_setting_key`) | Meaning |
 |---|---|---|---|
 | `capture.mic_device_id` | read + write | Yes (`capture.`) | Chosen microphone ("" = system default). |
+| `live.enabled` | read + write (`LiveCaptionsRow.tsx`) | Yes (this exact key) | Live captions on/off, default on |
 | `ui.recording.remind_notice` | read + write (`RemindNoticeRow.tsx`) | Yes (`ui.`) | Record-start reminder on/off (`recordingBar.ts:9`). |
 | `ui.privacy.disk_encryption_banner_dismissed` | read + write | Yes (`ui.`) | Banner dismissed (`privacy.ts:8`). |
 | `consent.cloud_llm.<provider>` | read via `useCloudConsent`; recorded only by the backend's `request_cloud_consent` | No: read-only to the webview (`is_webview_writable_setting_key`) | See [ui-confirm-consent](ui-confirm-consent.md). |

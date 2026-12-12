@@ -91,7 +91,8 @@ describe("LivePane", () => {
     await mount(true);
     await status("paused");
     expect(banner()).not.toContain("You're still recording");
-    expect(banner()).toContain("The full transcript will cover everything.");
+    expect(banner()).not.toContain("cover everything");
+    expect(banner()).toContain("The full transcript will have everything that was recorded.");
   });
 
   it("keeps the backend's own words when captions can't run", async () => {
