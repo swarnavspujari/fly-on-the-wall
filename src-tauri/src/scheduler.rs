@@ -97,6 +97,7 @@ pub fn enqueue_in(
         // must not stop it. (Only here: a retry of the same job keeps a
         // pending cancel, see `tick`.)
         state.cancel_requests.lock().unwrap().remove(meeting_id);
+        state.restart_requests.lock().unwrap().remove(meeting_id);
         // The earlier run's AI pass, if it hasn't started, would work on a
         // transcript this run replaces; this run queues its own when done.
         if state.ai_queue.remove_pending(meeting_id) {
@@ -1436,6 +1437,19 @@ mod tests {
             assert!(!state.ai_queue.is_pending(&m));
             assert!(!state.cancel_requests.lock().unwrap().contains(&m));
         }
+    }
+
+    /// A restart nothing came of must not start a later run over.
+    #[test]
+    fn a_new_job_drops_a_stale_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (_, sink) = collecting();
+        let m = real_meeting(&state);
+        let restarts = &state.restart_requests;
+        restarts.lock().unwrap().insert(m.clone(), "de".into());
+        enqueue(&state, &sink, &m).unwrap();
+        assert!(restarts.lock().unwrap().is_empty());
     }
 
     /// Cancel (a deleted note's, above all) wins over an earlier restart.

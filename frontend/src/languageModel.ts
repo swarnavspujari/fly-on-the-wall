@@ -10,9 +10,9 @@ const ENGLISH = "en";
 /** The values above "Other languages", in order. */
 const FIRST = [ENGLISH, HINDI_ENGLISH, AUTO];
 
-/** Window event after Settings saves its transcript settings: an open note
- *  under it shows the default language. */
-export const TRANSCRIPT_SETTINGS_SAVED = "fotw:transcript-settings-saved";
+/** Window event: the default language was saved in Settings, or a run was asked
+ *  for in another one. An open note shows either. */
+export const LANGUAGE_CHANGED = "fotw:language-changed";
 
 export interface LanguageMenu {
   first: LanguageOption[];

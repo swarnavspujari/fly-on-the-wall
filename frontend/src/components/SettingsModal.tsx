@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import type { CSSProperties, ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, Copy, Plus } from "lucide-react";
@@ -51,6 +52,7 @@ import {
   claudeCodeCommand,
   dataTiles,
   effectiveModel,
+  hardwareRow,
   isAsrDirty,
   madeOnHelper,
   matchSections,
@@ -66,7 +68,7 @@ import {
   type SectionId,
   type SettingsFocus,
 } from "../settingsModel";
-import { TRANSCRIPT_SETTINGS_SAVED } from "../languageModel";
+import { LANGUAGE_CHANGED } from "../languageModel";
 import { LanguageHelper, LanguageSelect } from "./LanguageMenu";
 
 interface Props {
@@ -248,6 +250,7 @@ export default function SettingsModal({
   const [autoMsg, setAutoMsg] = useState<string | null>(null);
   const [gpuBusy, setGpuBusy] = useState(false);
   const [gpuMsg, setGpuMsg] = useState<string | null>(null);
+  const gpuMenuRef = useRef<HTMLSpanElement>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
   const [backfillBusy, setBackfillBusy] = useState(false);
@@ -366,6 +369,14 @@ export default function SettingsModal({
 
   /** Saved settings only (installs, GPU re-test): keeps unsaved edits. */
   const refreshSaved = () => api.getAsrSettings().then(setSettings);
+
+  // The first look for graphics cards finished while Settings was open.
+  useEffect(() => {
+    const un = listen("asr:hardware", () => {
+      api.getAsrSettings().then(setSettings).catch(console.error);
+    });
+    return () => void un.then((stop) => stop());
+  }, []);
 
   const loadLlm = () =>
     api.getLlmSettings().then(
@@ -535,7 +546,7 @@ export default function SettingsModal({
     setSaveError(null);
     try {
       await api.setAsrSettings(asrUpdateFrom(draft, settings, autoTranscribe, groqKey));
-      window.dispatchEvent(new Event(TRANSCRIPT_SETTINGS_SAVED));
+      window.dispatchEvent(new Event(LANGUAGE_CHANGED));
       setGroqKey("");
       await load();
       return true;
@@ -553,16 +564,15 @@ export default function SettingsModal({
     setSaveError(null);
   };
 
-  /** Turning GPU off then on clears the stored speed-test verdict, so the
-   *  next transcription measures again (backend: set_asr_settings). */
+  /** The next transcription tests the graphics cards again. */
   const testGpuAgain = async () => {
     if (!settings) return;
+    // The button goes away with what it reset: keep the keyboard in the row.
+    gpuMenuRef.current?.querySelector("select")?.focus();
     setGpuBusy(true);
     setGpuMsg(null);
     try {
-      const base = asrUpdateFrom(asrDraftFrom(settings), settings, autoTranscribe, "");
-      await api.setAsrSettings({ ...base, use_gpu: false });
-      await api.setAsrSettings({ ...base, use_gpu: true });
+      await api.retestGpu();
     } catch (e) {
       setGpuMsg(String(e));
     } finally {
@@ -985,7 +995,6 @@ export default function SettingsModal({
   const provider = llm?.providers.find((x) => x.id === llmProvider) ?? null;
   const providerCloud = !!provider && !provider.is_local;
   const cloudProvider = providerCloud ? provider : null;
-  const gpuUnavailable = settings?.gpu_available === false;
 
   /* ---------------------------------------------------------- render: rows */
 
@@ -1025,21 +1034,16 @@ export default function SettingsModal({
     />
   );
 
-  const gpuHelper = (() => {
-    if (gpuMsg) return gpuMsg;
-    if (gpuUnavailable)
-      return "Not available on this Mac. GPU transcription needs Apple Silicon, so this computer uses the CPU.";
-    if (!draft?.useGpu) return "Off. Transcripts are made on the CPU.";
-    const bench = settings?.gpu_bench;
-    if (!bench) return "A one-time speed test runs at the start of the next transcription.";
-    if (bench.verdict === "gpu")
-      return `Speed test: GPU ${bench.gpu_secs?.toFixed(0)} s, CPU ${bench.cpu_secs?.toFixed(0)} s. Transcribing on the GPU.`;
-    if (bench.gpu_secs != null && bench.cpu_secs != null)
-      return `Speed test: GPU ${bench.gpu_secs.toFixed(0)} s, CPU ${bench.cpu_secs.toFixed(0)} s. The CPU is faster here, so it stays on the CPU.`;
-    return "GPU transcription failed on this computer, so it stays on the CPU. Test again to retry.";
-  })();
-  const showGpuTestAgain =
-    !gpuUnavailable && !!settings?.use_gpu && !!settings.gpu_bench && !!draft?.useGpu;
+  const gpuRow =
+    settings && draft
+      ? hardwareRow(
+          settings.hardware,
+          settings.gpu_available,
+          draft.gpuDevice,
+          effectiveModel(draft, settings.models).id,
+          draft.quality === "light",
+        )
+      : null;
 
   /* Ollama (local provider) */
   const effOllamaModel = (llmModel || provider?.default_model || "llama3.1").trim();
@@ -1418,10 +1422,7 @@ export default function SettingsModal({
                             title="This computer"
                             helperTone="mono"
                             helper={
-                              `${settings.hw.cpu_cores} cores · ${settings.hw.ram_gb} GB RAM · ` +
-                              (settings.hw.gpu_name
-                                ? `${settings.hw.gpu_name} (${Math.round((settings.hw.vram_mb ?? 0) / 1024)} GB VRAM)`
-                                : "no NVIDIA GPU") +
+                              `${settings.hw.cpu_cores} cores · ${settings.hw.ram_gb} GB RAM` +
                               ` · recommended quality: ${TIER_NAMES[settings.hw.recommended_tier] ?? settings.hw.recommended_tier}`
                             }
                           />
@@ -1469,31 +1470,44 @@ export default function SettingsModal({
                               />
                             }
                           />
-                          <SettingsRow
-                            title="Use the graphics card"
-                            helper={gpuHelper}
-                            helperTone={gpuMsg ? "error" : "default"}
-                            control={
-                              <>
-                                {showGpuTestAgain && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    disabled={asrBusy}
-                                    onClick={() => void testGpuAgain()}
-                                  >
-                                    {gpuBusy ? "Resetting…" : "Test again"}
-                                  </Button>
-                                )}
-                                <Switch
-                                  label="Use the graphics card"
-                                  checked={!gpuUnavailable && draft.useGpu}
-                                  disabled={gpuUnavailable}
-                                  onChange={(v) => patchDraft({ useGpu: v })}
-                                />
-                              </>
-                            }
-                          />
+                          {gpuRow && (
+                            <SettingsRow
+                              title="Transcription hardware"
+                              helper={
+                                <span id="settings-hardware-helper" role="status">
+                                  {gpuMsg ?? gpuRow.helper}
+                                </span>
+                              }
+                              helperTone={gpuMsg ? "error" : gpuRow.tone}
+                              control={
+                                <>
+                                  {gpuRow.testAgain && (
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      disabled={asrBusy}
+                                      onClick={() => void testGpuAgain()}
+                                    >
+                                      {gpuBusy ? "Resetting…" : "Test again"}
+                                    </Button>
+                                  )}
+                                  {gpuRow.options.length > 0 && (
+                                    <span ref={gpuMenuRef} style={{ maxWidth: "100%" }}>
+                                      <Select
+                                        aria-label="Transcription hardware"
+                                        aria-describedby="settings-hardware-helper"
+                                        style={{ width: 250, maxWidth: "100%" }}
+                                        value={draft.gpuDevice}
+                                        disabled={gpuRow.disabled}
+                                        options={gpuRow.options}
+                                        onChange={(e) => patchDraft({ gpuDevice: e.target.value })}
+                                      />
+                                    </span>
+                                  )}
+                                </>
+                              }
+                            />
+                          )}
                           <SettingsRow
                             id="settings-row-engine"
                             className={flash === "engine" ? "fly-settings-flash" : undefined}
@@ -1519,7 +1533,7 @@ export default function SettingsModal({
                                 use_groq: draft.madeOn === "hybrid",
                                 max_quality: draft.maxQuality,
                                 model_id: draft.modelId || null,
-                                gpu_expected: settings.gpu_expected && draft.useGpu,
+                                gpu_expected: settings.gpu_expected && draft.gpuDevice !== "cpu",
                               }}
                             />
                             <span className="mt-1 block text-text-3">

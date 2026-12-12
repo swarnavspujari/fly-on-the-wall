@@ -34,8 +34,9 @@ impl Storage {
     }
 
     /// [`enqueue_transcription`](Self::enqueue_transcription) in a given
-    /// spoken language. It stays with the job (retries and restarts keep it);
-    /// the meeting takes it only once the new transcript is saved.
+    /// spoken language. It stays with the job (retries and restarts keep it,
+    /// and so does queuing a failed job again without one: that is the same
+    /// request); the meeting takes it only once the new transcript is saved.
     pub fn enqueue_transcription_in(
         &self,
         meeting_id: &str,
@@ -47,7 +48,7 @@ impl Storage {
              VALUES (?1, 'queued', 0, NULL, ?2, ?2, ?3)
              ON CONFLICT(meeting_id) DO UPDATE
                 SET status = 'queued', attempts = 0, last_error = NULL, updated_at = ?2,
-                    language = ?3
+                    language = CASE status WHEN 'failed' THEN COALESCE(?3, language) ELSE ?3 END
                 WHERE status IN ('done', 'failed')",
             (meeting_id, &now, language),
         )?;
@@ -72,6 +73,17 @@ impl Storage {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Drop what a failed run was asked for: the meeting's own choice counts
+    /// from here on.
+    pub fn forget_failed_transcription_language(&self, meeting_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE transcription_jobs SET language = NULL
+             WHERE meeting_id = ?1 AND status = 'failed'",
+            [meeting_id],
+        )?;
+        Ok(())
     }
 
     /// Oldest queued job (FIFO by last state change, so a retried job goes to
@@ -237,9 +249,17 @@ mod tests {
         s.mark_transcription_running("m1").unwrap();
         s.reset_running_transcriptions().unwrap();
         assert_eq!(language().as_deref(), Some("hi-en"));
+        // it gave up, and the user asks again: the same request
+        s.mark_transcription_failed("m1", 3, "boom").unwrap();
+        s.enqueue_transcription("m1").unwrap();
+        assert_eq!(language().as_deref(), Some("hi-en"));
+        s.mark_transcription_failed("m1", 3, "boom").unwrap();
+        s.enqueue_transcription_in("m1", Some("de")).unwrap();
+        assert_eq!(language().as_deref(), Some("de"));
         s.mark_transcription_done("m1").unwrap();
         s.enqueue_transcription("m1").unwrap();
         assert_eq!(language(), None);
+        s.mark_transcription_failed("m1", 3, "boom").unwrap();
     }
 
     #[test]

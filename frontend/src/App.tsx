@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { listen } from "@tauri-apps/api/event";
 import { PanelLeft } from "lucide-react";
 import { api } from "./api";
+import { LANGUAGE_CHANGED } from "./languageModel";
 import { pickInProgressEvent, seedFromEvent } from "./calendarMatch";
 import { WHISPER_ENGINE_ID } from "./types";
 import type { SettingsFocus } from "./settingsModel";
@@ -843,6 +844,7 @@ export default function App() {
     setPipeStage((s) => s ?? "starting");
     try {
       await api.transcribeMeeting(id, language);
+      window.dispatchEvent(new Event(LANGUAGE_CHANGED));
     } catch (e) {
       setError(String(e));
       if (openMeetingIdRef.current === id) setPipeStage(await api.pipelineStage(id));

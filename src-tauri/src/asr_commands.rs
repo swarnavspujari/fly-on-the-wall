@@ -228,13 +228,12 @@ pub struct AsrSettings {
     pub max_quality: bool,
     pub has_groq_key: bool,
     pub auto_transcribe: bool,
-    pub use_gpu: bool,
+    /// The "Transcription hardware" row: the choice, the GPUs, how they did.
+    pub hardware: gpu::Hardware,
     /// Whether GPU transcription is possible on this machine at all. False on
     /// Intel Macs (Metal there silently corrupts output — see gpu.rs), where
-    /// the Settings toggle shows as unavailable instead of promising a GPU.
+    /// the Settings row shows as unavailable instead of promising a GPU.
     pub gpu_available: bool,
-    /// This machine's one-time GPU-vs-CPU benchmark verdict, if it ran.
-    pub gpu_bench: Option<gpu::GpuBench>,
     pub hw: hw::HwInfo,
     pub models: Vec<ModelStatus>,
     /// The whisper.cpp engine (whisper-cli) is resolvable right now — a managed
@@ -258,7 +257,10 @@ pub struct AsrSettings {
 /// so nvidia-smi only ever runs here on the very first launch — off the IPC
 /// thread — before the background warm-up (lib.rs) has landed.
 #[tauri::command]
-pub async fn get_asr_settings(state: State<'_, AppState>) -> CmdResult<AsrSettings> {
+pub async fn get_asr_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<AsrSettings> {
     let cached = {
         let storage = state.storage.lock().unwrap();
         hw::cached(&storage)
@@ -297,6 +299,14 @@ pub async fn get_asr_settings(state: State<'_, AppState>) -> CmdResult<AsrSettin
         models::WHISPER_CLI_NAMES,
     );
     let engine_managed = models::artifact(models::WHISPER_ENGINE_ID).is_some();
+    let hardware = gpu::hardware(&storage);
+    // No list yet: a recording was running at launch, when it is normally made.
+    #[cfg(windows)]
+    if hardware.detection == "pending" {
+        gpu::refresh_in_background(&app);
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 
     Ok(AsrSettings {
         tier: get("asr.tier").unwrap_or_else(|| hw_info.recommended_tier.clone()),
@@ -310,14 +320,13 @@ pub async fn get_asr_settings(state: State<'_, AppState>) -> CmdResult<AsrSettin
             .flatten()
             .is_some(),
         auto_transcribe: get("asr.auto_transcribe").as_deref() != Some("false"),
-        use_gpu: gpu::enabled(&storage),
+        hardware,
         #[cfg(target_os = "macos")]
         gpu_available: gpu::is_apple_silicon(),
         #[cfg(not(target_os = "macos"))]
         gpu_available: true,
-        gpu_bench: gpu::stored(&storage),
         language: language::setting(&storage),
-        gpu_expected: gpu::expected(&storage, &hw_info),
+        gpu_expected: gpu::expected(&storage),
         hw: hw_info,
         models,
         engine_installed,
@@ -332,7 +341,8 @@ pub struct AsrSettingsUpdate {
     pub use_groq: bool,
     pub max_quality: bool,
     pub auto_transcribe: bool,
-    pub use_gpu: bool,
+    /// `"auto"`, `"cpu"` or the id of a listed GPU.
+    pub gpu_device: String,
     /// The default spoken language; `None` leaves it as it is.
     #[serde(default)]
     pub language: Option<String>,
@@ -381,21 +391,7 @@ pub fn set_asr_settings(state: State<'_, AppState>, update: AsrSettingsUpdate) -
                 },
             )
             .map_err(|e| e.to_string())?;
-        // Turning GPU off→on is the "try again" gesture: clear the stored
-        // benchmark verdict so the next transcription re-measures (a failed
-        // or slow GPU verdict would otherwise stick forever).
-        let was_on = gpu::enabled(&storage);
-        if update.use_gpu && !was_on {
-            storage
-                .set_setting(gpu::BENCH_KEY, "")
-                .map_err(|e| e.to_string())?;
-        }
-        storage
-            .set_setting(
-                gpu::USE_GPU_KEY,
-                if update.use_gpu { "true" } else { "false" },
-            )
-            .map_err(|e| e.to_string())?;
+        gpu::set_choice(&storage, &gpu::Choice::parse(&update.gpu_device))?;
     }
     if let Some(key) = update.groq_key {
         if key.is_empty() {
@@ -411,6 +407,25 @@ pub fn set_asr_settings(state: State<'_, AppState>, update: AsrSettingsUpdate) -
         }
     }
     Ok(())
+}
+
+/// "Test again": forget what is known about the GPUs' speed and failures, so
+/// the next transcription finds out again.
+#[tauri::command]
+pub fn retest_gpu(state: State<'_, AppState>) -> CmdResult<()> {
+    gpu::retest(&state.storage.lock().unwrap())
+}
+
+/// Why transcription is on the CPU although the GPU was wanted, if the user
+/// hasn't been told yet (the corner notice).
+#[tauri::command]
+pub fn gpu_off_notice(state: State<'_, AppState>) -> CmdResult<Option<gpu::GpuOff>> {
+    Ok(gpu::off_notice(&state.storage.lock().unwrap()))
+}
+
+#[tauri::command]
+pub fn dismiss_gpu_off_notice(state: State<'_, AppState>) -> CmdResult<()> {
+    gpu::dismiss_off_notice(&state.storage.lock().unwrap())
 }
 
 /// Pre-download an artifact from Settings (progress via `model:progress`).

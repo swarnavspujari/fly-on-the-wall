@@ -1158,8 +1158,9 @@ export default function Editor({
   const audioDeleted = !!privacy?.audio_deleted_at;
 
   // Spoken language of the shown meeting. Read again when its transcript
-  // changes: a finished run sets it.
-  const language = useMeetingLanguage(meeting?.id ?? null, transcript);
+  // changes or a run starts or ends: a run shows its own, and sets it.
+  const running = pipeStage != null;
+  const language = useMeetingLanguage(meeting?.id ?? null, transcript, running);
   // Recording into a note that has one keeps its earlier transcript on screen:
   // only this meeting's own counts.
   const transcribed =

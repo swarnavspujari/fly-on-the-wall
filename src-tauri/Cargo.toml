@@ -67,9 +67,14 @@ tauri-plugin-single-instance = "2"
 rfd = { version = "0.17", default-features = false, features = ["common-controls-v6", "gtk3"] }
 
 # Recording compression runs on a background-priority thread (CPU + I/O).
-# Same windows version fly-audio already builds; only a feature is added.
+# DXGI lists the graphics cards and their memory (gpu.rs).
+# Same windows version fly-audio already builds; only features are added.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_System_Threading"] }
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Threading",
+] }
 # On macOS (QoS class) and Linux (per-thread nice): already in the tree.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"

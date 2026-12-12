@@ -6,6 +6,7 @@
 //! timeline. Fully local; works on every hardware tier.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fly_audio::vad::SpeechSpan;
 use fly_core::Word;
@@ -20,6 +21,7 @@ pub(crate) const NORMALIZE_TARGET_PEAK: f32 = 0.85;
 /// …but a nearly-silent batch is never boosted more than this (~30 dB).
 pub(crate) const NORMALIZE_MAX_GAIN: f32 = 31.6;
 
+#[derive(Clone)]
 pub struct WhisperCppEngine {
     /// Path to whisper-cli(.exe).
     pub exe: PathBuf,
@@ -30,6 +32,10 @@ pub struct WhisperCppEngine {
     /// on the pinned Windows build) decodes on CPU. False leaves the build's
     /// default untouched — identical invocation to before this flag existed.
     pub force_cpu: bool,
+    /// The GPU to decode on, for the Vulkan build: a run that ends up anywhere
+    /// else fails instead of passing as a GPU run, and one that hangs is
+    /// stopped (`vulkan::run_limit`). `None` = the build's own default.
+    pub device: Option<crate::vulkan::VulkanDevice>,
     /// Persist each completed batch next to the input wav and skip batches a
     /// previous run of the same plan already decoded (crate::checkpoint) —
     /// hours of finished ASR must survive a crash, restart, or failover.
@@ -288,6 +294,10 @@ impl WhisperCppEngine {
         if self.force_cpu {
             args.push("-ng".into());
         }
+        if let Some(device) = &self.device {
+            crate::vulkan::select(&mut cmd, &mut args, device);
+        }
+        // last: a response file only counts as the one argument there is
         if let Some(lines) = response_file(&args, decode) {
             std::fs::write(&args_file, lines)?;
             cmd.arg(format!("@{}", args_file_arg[0].display()));
@@ -303,17 +313,35 @@ impl WhisperCppEngine {
             cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
 
-        let output = fly_sidecar::output(&mut cmd)
+        // Never a limit on the CPU: slow is all it can be.
+        // All the pieces count: they share the run.
+        let samples: usize = pieces.iter().map(|p| p.len()).sum();
+        let audio = Duration::from_secs_f64(samples as f64 / f64::from(rate.max(1)));
+        let limit = self
+            .device
+            .as_ref()
+            .map(|_| crate::vulkan::run_limit(audio));
+        let output = fly_sidecar::output_within(&mut cmd, limit)
             .await
-            .map_err(|e| AsrError::Engine(format!("failed to launch whisper-cli: {e}")))?;
-        log_device_lines(&String::from_utf8_lossy(&output.stderr));
+            .map_err(|e| {
+                AsrError::Engine(if e.kind() == std::io::ErrorKind::TimedOut {
+                    format!("whisper-cli hung on the graphics card: {e}")
+                } else {
+                    format!("failed to launch whisper-cli: {e}")
+                })
+            })?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        log_device_lines(&stderr);
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(AsrError::Engine(format!(
-                "whisper-cli exited with {}: {}",
+                "whisper-cli exited with {}: {} {}",
                 output.status,
+                crate::vulkan::telling_lines(&stderr),
                 stderr.chars().take(500).collect::<String>()
             )));
+        }
+        if let Some(device) = &self.device {
+            crate::vulkan::check_used(&stderr, device).map_err(AsrError::Engine)?;
         }
 
         // bytes, not a string: the file is not always valid UTF-8 (see below)
@@ -499,6 +527,7 @@ pub(crate) fn cumulative_progress(batches: &[Vec<SpeechSpan>]) -> Vec<crate::Tra
                 done_ms,
                 total_ms,
                 quota_wait_ms: None,
+                decoded_now: true,
             }
         })
         .collect()
@@ -623,6 +652,7 @@ mod tests {
             model,
             threads: 1,
             force_cpu: true,
+            device: None,
             resume: true,
         };
         let raw = engine
@@ -663,6 +693,7 @@ mod tests {
             model,
             threads: 1,
             force_cpu: true,
+            device: None,
             resume: false,
         };
         let err = engine

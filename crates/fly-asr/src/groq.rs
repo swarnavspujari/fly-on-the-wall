@@ -139,6 +139,7 @@ impl TranscriptionEngine for GroqEngine {
                 done_ms: 0,
                 total_ms: total_speech_ms,
                 quota_wait_ms: None,
+                decoded_now: false,
             });
         }
         // Uploads are cut at speech-span gaps (plan_batches). Only a single
@@ -148,7 +149,10 @@ impl TranscriptionEngine for GroqEngine {
             if let Some(done) = resumed.get(bi) {
                 language = language.or_else(|| done.language.clone());
                 words.extend(done.words.iter().cloned());
-                on_progress(progress);
+                on_progress(crate::TranscribeProgress {
+                    decoded_now: false,
+                    ..progress
+                });
                 continue;
             }
             // between batches is the cheap place to abort: everything decoded
@@ -371,6 +375,7 @@ impl GroqEngine {
                     done_ms: ctx.done_ms,
                     total_ms: ctx.total_ms,
                     quota_wait_ms: Some(remaining),
+                    decoded_now: false,
                 });
             }
             let step = remaining.min(1_000);
@@ -383,6 +388,7 @@ impl GroqEngine {
                 done_ms: ctx.done_ms,
                 total_ms: ctx.total_ms,
                 quota_wait_ms: None,
+                decoded_now: false,
             });
         }
 

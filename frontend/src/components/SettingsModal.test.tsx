@@ -441,6 +441,35 @@ describe("Settings overlay", () => {
     expect(byText("button", "Open logs folder")).not.toBeNull();
   });
 
+  it("saves the transcription hardware and tests it again", async () => {
+    await open({ initialFocus: "engine" });
+    const menu = $<HTMLSelectElement>('select[aria-label="Transcription hardware"]')!;
+    const helper = () => $(`#${menu.getAttribute("aria-describedby")}`)!.textContent;
+    expect(menu.value).toBe("auto");
+    expect(helper()).toContain("A short speed test runs before the next transcript.");
+    await choose(menu, "cpu");
+    expect(helper()).toContain("Slower");
+    await click(byText("button", "Save changes")!);
+    expect((await api.getAsrSettings()).hardware.choice).toBe("cpu");
+    await choose(menu, "auto");
+    await click(byText("button", "Save changes")!);
+    expect((await api.getAsrSettings()).hardware.choice).toBe("auto");
+  });
+
+  it("keeps the keyboard in the hardware row after Test again", async () => {
+    const saved = await api.getAsrSettings();
+    const off = { cause: "listing" as const, device: null };
+    const failed = { ...saved, hardware: { ...saved.hardware, off } };
+    const spy = vi.spyOn(api, "getAsrSettings").mockResolvedValue(failed);
+    await open({ initialFocus: "engine" });
+    const button = byText("button", "Test again")! as HTMLButtonElement;
+    button.focus();
+    spy.mockRestore();
+    await click(button);
+    expect(byText("button", "Test again")).toBeFalsy();
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Transcription hardware");
+  });
+
   it("deep link 'engine' opens Transcripts › More options at the models list", async () => {
     await open({ initialFocus: "engine" });
     const row = $("#settings-row-engine")!;

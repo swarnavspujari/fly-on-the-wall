@@ -7,7 +7,7 @@ import {
   languageLabel,
   languageMenu,
   languageNote,
-  TRANSCRIPT_SETTINGS_SAVED,
+  LANGUAGE_CHANGED,
   type LanguageChoice,
   type LanguageContext,
 } from "../languageModel";
@@ -110,7 +110,7 @@ export function LanguageHelper({
 /** The open meeting's language. `saved` is null while it follows the default
  *  (or was transcribed before meetings had one). `reload` changes whenever a
  *  run may have set it. */
-export function useMeetingLanguage(meetingId: string | null, reload: unknown) {
+export function useMeetingLanguage(meetingId: string | null, reload: unknown, running = false) {
   const [info, setInfo] = useState<LanguageInfo | null>(null);
   const [loaded, setLoaded] = useState<{ id: string; language: string | null } | null>(null);
   useEffect(() => {
@@ -125,12 +125,12 @@ export function useMeetingLanguage(meetingId: string | null, reload: unknown) {
         })
         .catch(console.error);
     load();
-    window.addEventListener(TRANSCRIPT_SETTINGS_SAVED, load);
+    window.addEventListener(LANGUAGE_CHANGED, load);
     return () => {
       live = false;
-      window.removeEventListener(TRANSCRIPT_SETTINGS_SAVED, load);
+      window.removeEventListener(LANGUAGE_CHANGED, load);
     };
-  }, [meetingId, reload]);
+  }, [meetingId, reload, running]);
 
   // never another meeting's, while this one's loads
   if (!info || !loaded || loaded.id !== meetingId) return null;

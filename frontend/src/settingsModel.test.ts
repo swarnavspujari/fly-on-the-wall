@@ -7,6 +7,7 @@ import {
   claudeCodeCommand,
   dataTiles,
   effectiveModel,
+  hardwareRow,
   isAsrDirty,
   matchSections,
   mcpCommand,
@@ -15,7 +16,25 @@ import {
   serverChangeNeedsKey,
   serverChanged,
 } from "./settingsModel";
-import type { AsrSettings, LlmSettings } from "./types";
+import type { AsrSettings, Hardware, LlmSettings } from "./types";
+
+const MODEL = "ggml-large-v3-turbo-q5_0";
+const RTX = "NVIDIA GeForce RTX 3050 Laptop GPU";
+const IRIS = "Intel(R) Iris(R) Xe Graphics";
+const hardware = (p: Partial<Hardware> = {}): Hardware => ({
+  choice: "auto",
+  lists_devices: true,
+  detection: "ready",
+  devices: [
+    { id: RTX, name: RTX, kind: "dedicated", memory_mb: 3962 },
+    { id: IRIS, name: IRIS, kind: "built_in", memory_mb: 128 },
+  ],
+  tests: [],
+  paused: [],
+  fault: null,
+  off: null,
+  ...p,
+});
 
 const asr = (p: Partial<AsrSettings> = {}): AsrSettings => ({
   tier: "balanced",
@@ -24,9 +43,8 @@ const asr = (p: Partial<AsrSettings> = {}): AsrSettings => ({
   max_quality: false,
   has_groq_key: false,
   auto_transcribe: true,
-  use_gpu: true,
+  hardware: hardware(),
   gpu_available: true,
-  gpu_bench: null,
   hw: { ram_gb: 16, cpu_cores: 8, gpu_name: null, vram_mb: null, recommended_tier: "balanced" },
   models: [
     { id: "ggml-small-q5_1", display: "small", bytes: 1, installed: true },
@@ -139,7 +157,7 @@ describe("transcript draft", () => {
       { tier: "balanced", use_groq: true },
       { tier: "cloud" },
       { tier: "cloud", use_groq: true },
-      { tier: "balanced", use_gpu: false, auto_transcribe: false },
+      { tier: "balanced", hardware: hardware({ choice: "cpu" }), auto_transcribe: false },
     ];
     for (const c of combos) {
       const saved = asr(c);
@@ -152,7 +170,7 @@ describe("transcript draft", () => {
         use_groq: saved.use_groq,
         max_quality: saved.max_quality,
         auto_transcribe: saved.auto_transcribe,
-        use_gpu: saved.use_gpu,
+        gpu_device: saved.hardware.choice,
         language: saved.language.value,
         groq_key: null,
       });
@@ -181,7 +199,7 @@ describe("transcript draft", () => {
     const saved = asr();
     const d = asrDraftFrom(saved);
     expect(isAsrDirty({ ...d, quality: "best" }, saved, "")).toBe(true);
-    expect(isAsrDirty({ ...d, useGpu: false }, saved, "")).toBe(true);
+    expect(isAsrDirty({ ...d, gpuDevice: "cpu" }, saved, "")).toBe(true);
     expect(isAsrDirty({ ...d, language: "hi-en" }, saved, "")).toBe(true);
     expect(isAsrDirty({ ...d, modelId: "ggml-small-q5_1" }, saved, "")).toBe(true);
     expect(isAsrDirty(d, saved, "gsk_")).toBe(true);
@@ -295,5 +313,146 @@ describe("serverChanged / customServerHost", () => {
     expect(customServerHost("openai", "https://proxy.example:8443/v1")).toBe("proxy.example:8443");
     expect(customServerHost("nim", "https://nim.example/v1")).toBe("nim.example");
     expect(customServerHost("anthropic", "https://other.example")).toBeNull();
+  });
+});
+
+describe("the Transcription hardware row", () => {
+  const row = (p: Partial<Hardware> = {}, choice = p.choice ?? "auto", fast = false) =>
+    hardwareRow(hardware(p), true, choice, MODEL, fast);
+  const labels = (r: ReturnType<typeof row>) => r.options.map((o) => o.label);
+  const test = (device_id: string, gpu_wins: boolean, gpu_secs = 8) => ({
+    device_id,
+    model_id: MODEL,
+    gpu_wins,
+    gpu_secs,
+    cpu_secs: 38,
+  });
+  const fault = (p: Partial<NonNullable<Hardware["fault"]>> = {}): Hardware["fault"] => ({
+    device_id: RTX,
+    device_name: RTX,
+    model_id: MODEL,
+    kind: "other",
+    finished_on: "cpu",
+    paused: false,
+    ...p,
+  });
+
+  it("offers Automatic, every card and the CPU", () => {
+    const r = row();
+    expect(labels(r)).toEqual(["Automatic", RTX, IRIS, "CPU only"]);
+    expect(r.helper).toBe(`Will use ${RTX}. A short speed test runs before the next transcript.`);
+    expect(r.testAgain).toBe(false);
+  });
+
+  it("numbers two cards of the same name", () => {
+    const twins = ["RTX", "RTX#2"].map((id) => ({
+      id,
+      name: "RTX",
+      kind: "dedicated" as const,
+      memory_mb: 1,
+    }));
+    const r = row({ devices: twins, choice: "RTX#2" });
+    expect(labels(r)).toEqual(["Automatic", "RTX 1", "RTX 2", "CPU only"]);
+    expect(r.helper).toBe("Always uses RTX 2.");
+  });
+
+  it("says what the speed test found, for this model only", () => {
+    expect(row({ tests: [test(RTX, true), test(IRIS, true, 18)] })).toMatchObject({
+      helper: `Using ${RTX}. Speed test: graphics card 8 s, CPU 38 s.`,
+      testAgain: true,
+    });
+    expect(row({ tests: [test(RTX, false, 41), test(IRIS, true, 18)] }).helper).toContain(
+      `Using ${IRIS}. Speed test: graphics card 18 s`,
+    );
+    expect(row({ tests: [test(RTX, false, 41), test(IRIS, false, 50)] }).helper).toBe(
+      "Using the CPU because it's faster here. Speed test: graphics card 41 s, CPU 38 s.",
+    );
+    expect(row({ tests: [{ ...test(RTX, true), model_id: "another" }] }).helper).toContain(
+      "Will use",
+    );
+  });
+
+  it("describes the choice in the menu, saved or not", () => {
+    expect(row({}, IRIS).helper).toBe(`Always uses ${IRIS}.`);
+    expect(row({}, "cpu").helper).toContain("Slower");
+    // a failure belongs to the saved choice
+    expect(row({ fault: fault() }, IRIS).helper).toBe(`Always uses ${IRIS}.`);
+  });
+
+  it("keeps a card that's gone, with what is used instead", () => {
+    const r = row({ choice: "Old GPU" });
+    expect(labels(r)[0]).toBe("Not found: Old GPU");
+    expect(r.helper).toBe(`Old GPU isn't available. Using ${RTX} until it's back.`);
+    expect(r.tone).toBe("warning");
+    // even when no card is left
+    expect(row({ choice: "Old GPU", devices: [] }).helper).toContain("Using the CPU until");
+  });
+
+  it("explains failures", () => {
+    expect(row({ fault: fault({ kind: "oom" }) }).helper).toBe(
+      "The last transcript ran out of graphics memory, so the CPU finished it. Close other apps before the next one, or choose Fast quality.",
+    );
+    expect(row({ fault: fault({ kind: "oom" }) }, "auto", true).helper).not.toContain("Fast");
+    expect(row({ fault: fault({ finished_on: "cloud" }) }).helper).toContain("so Groq did.");
+    expect(row({ fault: fault({ finished_on: IRIS }) })).toMatchObject({
+      helper: `${RTX} couldn't finish the last transcript, so ${IRIS} did.`,
+      tone: "warning",
+      testAgain: true,
+    });
+    const paused = row({
+      fault: fault({ paused: true }),
+      paused: [{ device_id: RTX, model_id: MODEL }],
+    });
+    expect(paused.helper).toContain(`Using ${IRIS} meanwhile.`);
+    expect(paused.testAgain).toBe(true);
+  });
+
+  it("names the fastest card, not the first", () => {
+    expect(row({ tests: [test(RTX, true, 20), test(IRIS, true, 9)] }).helper).toContain(
+      `Using ${IRIS}. Speed test: graphics card 9 s`,
+    );
+  });
+
+  it("says why no card is used, with or without a list", () => {
+    const off = { cause: "listing" as const, device: null };
+    const tests = [test(RTX, true)];
+    for (const p of [
+      { off, tests },
+      { off, devices: [] },
+    ])
+      expect(row(p)).toMatchObject({
+        helper: "Using the CPU. The graphics card didn't respond.",
+        tone: "warning",
+        testAgain: true,
+      });
+    // it was about the saved choice
+    expect(row({ off }, "cpu").helper).toContain("Slower");
+  });
+
+  it("shows no menu when there is nothing to choose", () => {
+    expect(row({ devices: [] })).toMatchObject({
+      helper: "No graphics card found, so transcripts are made on the CPU.",
+      options: [],
+    });
+    expect(row({ devices: [], detection: "failed" }).options).toEqual([]);
+    expect(hardwareRow(hardware(), false, "auto", MODEL, false).options).toEqual([]);
+  });
+
+  it("waits for the first list with the saved choice in place", () => {
+    const r = row({ devices: [], detection: "pending", choice: RTX });
+    expect(r.disabled).toBe(true);
+    expect(r.helper).toBe("Looking for graphics cards…");
+    expect(labels(r)).toContain(RTX);
+    expect(labels(r)).not.toContain(`Not found: ${RTX}`);
+  });
+
+  it("is Automatic or CPU only where cards aren't listed", () => {
+    const mac = { lists_devices: false, devices: [] };
+    expect(labels(row(mac))).toEqual(["Automatic", "CPU only"]);
+    expect(row(mac).testAgain).toBe(false);
+    expect(row({ ...mac, fault: fault({ device_id: "", paused: true }) })).toMatchObject({
+      tone: "warning",
+      testAgain: true,
+    });
   });
 });

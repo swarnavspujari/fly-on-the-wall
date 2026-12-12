@@ -7,7 +7,7 @@
 //! Writes `<clip>.<language>.json` (`{"words": [{"text", "start_ms", …}]}`)
 //! next to the recordings. Engines and models are hardlinked from the real
 //! data dir into a temporary one. Uses the GPU if its build is installed
-//! (pick one with GGML_VK_VISIBLE_DEVICES), unless FLY_LANG_CPU is set.
+//! (the one Automatic picks, after its speed test), unless FLY_LANG_CPU is set.
 
 use std::path::{Path, PathBuf};
 
@@ -61,14 +61,6 @@ fn clips_transcribe_in_the_chosen_language() {
         s.set_setting("asr.tier", &tier).unwrap();
         s.set_setting("asr.use_gpu", if gpu { "true" } else { "false" })
             .unwrap();
-        // skip the speed test: this measures words, not engines
-        let wanted = fly_app_lib::hw::default_model_for_tier(&tier, false);
-        let model = fly_app_lib::hw::model_for_language(wanted, Some(&language));
-        let bench = serde_json::json!({
-            "verdict": "gpu", "reason": "forced", "gpu_secs": null, "cpu_secs": null,
-            "model_id": model,
-        });
-        s.set_setting("asr.gpu_bench", &bench.to_string()).unwrap();
     }
 
     let mut wavs: Vec<PathBuf> = std::fs::read_dir(&clips)

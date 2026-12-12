@@ -9,6 +9,7 @@ import { api } from "../api";
 import type { ImportStaged, Meeting, Note, Transcript } from "../types";
 import Editor from "./Editor";
 import ImportQueue from "./ImportQueue";
+import { LANGUAGE_CHANGED } from "../languageModel";
 import { ConfirmProvider } from "./confirm";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -230,6 +231,20 @@ describe("the language chip", () => {
     expect(dialog()!.textContent).not.toContain("will be lost");
     await act(async () => button("Start again").click());
     expect(onTranscribeIn).toHaveBeenCalledWith("hi-en");
+  });
+
+  it("shows the language of the run under way, so you can switch back", async () => {
+    await api.setMeetingLanguage("ml", "en");
+    const { onTranscribeIn } = await openNote({ transcript });
+    vi.spyOn(api, "getMeetingLanguage").mockResolvedValue("hi-en");
+    await act(async () => {
+      window.dispatchEvent(new Event(LANGUAGE_CHANGED));
+    });
+    await flush();
+    expect(chip().textContent).toContain("Hindi + English");
+    await choose(menu(), "en");
+    await act(async () => button("Re-run transcription").click());
+    expect(onTranscribeIn).toHaveBeenCalledWith("en");
   });
 
   it("doesn't claim a language for a transcript from before it was recorded", async () => {

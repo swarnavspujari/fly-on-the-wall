@@ -435,3 +435,19 @@ Running log of technical decisions, newest last. Format: date — decision — w
   loopback already ignores the volume. Outputs with software volume weren't measured. The
   muted / 0 % warning now says "may", and stops for a recording once its system channel has
   heard sound while the output was silenced.
+- **2026-12-12 — A graphics card is a name, and a GPU run has to prove it.** On a laptop with
+  an Intel iGPU and an RTX 3050 the Vulkan build ran on device 0, the iGPU: 590 s of audio took
+  178 s there, 74 s on the RTX and 921 s on the CPU (busy machine, large-v3-turbo). Automatic
+  now times each card once against the CPU and tries the ones that won, fastest first;
+  the built-in card comes before the CPU because it was 5x faster. whisper-cli has no list
+  option, so we give the pinned Vulkan build a model it can't read: it prints ggml's devices
+  and stops in about a second, with exactly the names and indices a run will see. DXGI alone
+  would be faster but has no Vulkan index; it only adds memory sizes, and names until the
+  build is downloaded. An index that doesn't exist is not an error to whisper (CPU, exit 0),
+  so a run fails unless stderr names the chosen card as used. This replaces the 2026-07-08
+  rule that any GPU failure pins the machine to the CPU for good: two failed runs in a row
+  pause that card for that model for at most a week, and running out of memory never does.
+  A hung driver must not stop the queue, so GPU runs (never CPU runs) have a time limit far
+  above any card we measured: 2 minutes plus 5x the audio.
+  An old `asr.gpu_bench` result didn't say which card it measured: it is kept on computers
+  with one card and dropped on others.

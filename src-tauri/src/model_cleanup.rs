@@ -390,7 +390,7 @@ pub fn build_report(
     let stand_in = if wanted_installed {
         None
     } else {
-        models::best_installed_asr_model(data_dir, &wanted).map(|(id, _)| id)
+        models::best_installed_asr_model(data_dir, &wanted, Some(&usage.language)).map(|(id, _)| id)
     };
 
     let mut artifacts = Vec::new();

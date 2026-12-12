@@ -44,17 +44,25 @@ impl Chosen {
     }
 }
 
+/// Whether Groq can transcribe this language. It takes one for a whole upload,
+/// so Hindi + English would lose one of the two.
+pub fn cloud_can(language: &str) -> bool {
+    language != language::HINDI_ENGLISH
+}
+
 fn is_unfinished(job: &fly_storage::TranscriptionJob) -> bool {
     job.status == fly_storage::JOB_QUEUED || job.status == fly_storage::JOB_RUNNING
 }
 
 /// The language live captions of a recording are made in: one chosen for this
-/// meeting. Without one they detect it, as they always did: the default is
+/// meeting. Hindi + English is detected too: telling the two apart takes
+/// several runs for every few seconds of speech, and the recording needs the
+/// computer. Without a choice captions detect it, as they always did: the default is
 /// English until someone changes it, which says nothing about this meeting.
 pub fn for_captions(storage: &Storage, meeting_id: &str) -> Option<String> {
     let own = storage.meeting_language(meeting_id).ok().flatten()?;
     language::canonical(&own)
-        .filter(|l| *l != language::AUTO)
+        .filter(|l| ![language::AUTO, language::HINDI_ENGLISH].contains(l))
         .map(str::to_string)
 }
 
@@ -97,18 +105,36 @@ pub fn known(value: &str) -> Result<&'static str, String> {
     language::canonical(value).ok_or_else(|| "unknown language".to_string())
 }
 
-/// The language chosen for a meeting, or the one its transcript was made in.
-/// `None`: neither, so it follows the default.
+/// The language a meeting's run under way was asked for, else the one chosen
+/// for the meeting or its transcript was made in. `None`: neither, so it
+/// follows the default.
 #[tauri::command]
 pub fn get_meeting_language(
     state: State<'_, AppState>,
     meeting_id: String,
 ) -> Result<Option<String>, String> {
-    let storage = state.storage.lock().unwrap();
-    let own = storage
-        .meeting_language(&meeting_id)
-        .map_err(|e| e.to_string())?;
-    Ok(own.as_deref().and_then(language::canonical).map(Into::into))
+    shown(&state.storage.lock().unwrap(), &meeting_id)
+}
+
+/// A failed run counts as long as there is no transcript: Retry repeats it.
+/// With one, the transcript still on screen is in the meeting's own language.
+fn shown(storage: &Storage, meeting_id: &str) -> Result<Option<String>, String> {
+    let err = |e: fly_storage::StorageError| e.to_string();
+    let job = storage.transcription_job(meeting_id).map_err(err)?;
+    let run = match job {
+        Some(j) if is_unfinished(&j) => j.language,
+        Some(j) if j.status == fly_storage::JOB_FAILED => {
+            let transcribed = storage.get_transcript(meeting_id).map_err(err)?.is_some();
+            j.language.filter(|_| !transcribed)
+        }
+        _ => None,
+    };
+    let own = storage.meeting_language(meeting_id).map_err(err)?;
+    Ok([run, own]
+        .iter()
+        .flatten()
+        .find_map(|l| language::canonical(l))
+        .map(Into::into))
 }
 
 /// Choose a meeting's language before it is transcribed. Refused (`"busy"`)
@@ -132,7 +158,8 @@ fn choose(storage: &Storage, meeting_id: &str, language: Option<String>) -> Resu
         return Err(BUSY.into());
     }
     storage
-        .set_meeting_language(meeting_id, language)
+        .forget_failed_transcription_language(meeting_id)
+        .and_then(|()| storage.set_meeting_language(meeting_id, language))
         .map_err(|e| e.to_string())
 }
 
@@ -177,8 +204,50 @@ mod tests {
         s.enqueue_transcription_in(&m, Some("auto")).unwrap();
         assert_eq!(spoken(), "auto");
         // over: what that run was asked for is no longer a choice
-        s.mark_transcription_failed(&m, 3, "boom").unwrap();
+        s.mark_transcription_done(&m).unwrap();
         assert_eq!(spoken(), "de");
+    }
+
+    /// Hindi + English fails with Groq on, and the user presses Retry (which
+    /// names no language): the same language again, so still not to Groq.
+    #[test]
+    fn a_retry_keeps_the_language_and_stays_off_groq() {
+        let (_dir, s, m) = library();
+        s.enqueue_transcription_in(&m, Some("hi-en")).unwrap();
+        assert_eq!(shown(&s, &m).unwrap().as_deref(), Some("hi-en"));
+        s.mark_transcription_failed(&m, 3, "boom").unwrap();
+        assert_eq!(shown(&s, &m).unwrap().as_deref(), Some("hi-en"));
+        s.enqueue_transcription(&m).unwrap();
+        let spoken = chosen(&s, &m).unwrap().resolve(None);
+        assert_eq!(spoken, "hi-en");
+        assert!(!cloud_can(&spoken) && cloud_can("en") && cloud_can("auto"));
+        assert_eq!(s.meeting_language(&m).unwrap(), None);
+
+        // after a failure, another choice on the meeting replaces the run's
+        s.mark_transcription_failed(&m, 3, "boom").unwrap();
+        choose(&s, &m, Some("de".into())).unwrap();
+        s.enqueue_transcription(&m).unwrap();
+        assert_eq!(chosen(&s, &m).unwrap().resolve(None), "de");
+    }
+
+    /// A failed re-run leaves the old transcript, and its language, on show.
+    #[test]
+    fn a_failed_rerun_shows_the_transcripts_own_language() {
+        let (_dir, s, m) = library();
+        let t = fly_core::Transcript {
+            meeting_id: m.clone(),
+            language: Some("en".into()),
+            engine: "whisper.cpp".into(),
+            segments: vec![],
+            speakers: vec![],
+        };
+        s.save_transcript(&t).unwrap();
+        s.set_meeting_language(&m, Some("en")).unwrap();
+        s.enqueue_transcription_in(&m, Some("hi-en")).unwrap();
+        s.mark_transcription_running(&m).unwrap();
+        assert_eq!(shown(&s, &m).unwrap().as_deref(), Some("hi-en"));
+        s.mark_transcription_failed(&m, 3, "boom").unwrap();
+        assert_eq!(shown(&s, &m).unwrap().as_deref(), Some("en"));
     }
 
     #[test]
@@ -200,7 +269,7 @@ mod tests {
         let (_dir, s, m) = library();
         save_setting(&s, "de").unwrap();
         assert_eq!(for_captions(&s, &m), None);
-        for (chosen, captions) in [("hi-en", Some("hi-en")), ("en", Some("en")), ("auto", None)] {
+        for (chosen, captions) in [("hi-en", None), ("en", Some("en")), ("auto", None)] {
             choose(&s, &m, Some(chosen.into())).unwrap();
             assert_eq!(for_captions(&s, &m).as_deref(), captions);
         }

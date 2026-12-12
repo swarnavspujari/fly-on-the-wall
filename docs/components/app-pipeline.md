@@ -47,8 +47,11 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `speaker_undo_state` | `meeting_id: String` | `Result<Option<SpeakerUndoState { taken_at, changed_segments }>, String>` | `ui-attendees` (`AttendeeEditor.tsx:113`), via `api.speakerUndoState` |
 | `pipeline_stage` | `meeting_id: String` | `Option<String>` (the in-memory stage, `None` when idle) | `ui-app-shell` (`App.tsx:557`, `:797`, on opening a note), via `api.pipelineStage` |
 | `pipeline_failure` | `meeting_id: String` | `Option<String>` (the error of a job parked as failed) | `ui-app-shell` (`App.tsx:561`, `:798`), via `api.pipelineFailure` |
-| `get_asr_settings` | none | `Result<AsrSettings, String>` (tier, model, Groq, GPU, bench verdict, hardware, models, engine installed or managed) | `ui-settings` (`SettingsModal.tsx:340`, `:347`), via `api.getAsrSettings` |
-| `set_asr_settings` | `update: AsrSettingsUpdate { tier, model_id, use_groq, max_quality, auto_transcribe, use_gpu, groq_key: Option<String> }` | `Result<(), String>` | `ui-settings` (`SettingsModal.tsx:484`, `:501`, `:527-528` GPU re-test), via `api.setAsrSettings` |
+| `get_asr_settings` | none | `Result<AsrSettings, String>` (tier, model, Groq, `hardware` (GPU choice, list, speed tests, failures), computer, models, engine installed or managed) | `ui-settings` (`SettingsModal.tsx:340`, `:347`), via `api.getAsrSettings` |
+| `set_asr_settings` | `update: AsrSettingsUpdate { tier, model_id, use_groq, max_quality, auto_transcribe, gpu_device, groq_key: Option<String> }` | `Result<(), String>` | `ui-settings` (`SettingsModal.tsx:484`, `:501`), via `api.setAsrSettings` |
+| `retest_gpu` | none | `Result<(), String>`; forgets the GPUs' speed tests and failures | `ui-settings` "Test again", via `api.retestGpu` |
+| `gpu_off_notice` | none | `Result<Option<GpuOff { cause, device, seen }>, String>`: why transcription is on the CPU although a GPU was wanted, until dismissed | `ui-notices` (`GpuOffNotice.tsx`), via `api.gpuOffNotice` |
+| `dismiss_gpu_off_notice` | none | `Result<(), String>` | `ui-notices` (`GpuOffNotice.tsx`), via `api.dismissGpuOffNotice` |
 
 ### Events
 | Event | Emits / listens | Payload | Counterpart |
@@ -64,7 +67,7 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `waiting` | false | `mark_waiting` on enqueue, startup recovery, or a retry (`scheduler.rs:472-490`) | the detail, when there is one, is the whole line the UI shows: `Waiting for the recording to finish`, `Waiting for the transcript before it`, `Waiting to retry (attempt N failed)` |
 | `starting` | false | `pipeline.rs:165` | also takes the per-meeting guard |
 | `ensuring-models` | false | `pipeline.rs:240`, `:282-288`, `:299-307`, `:417-427` | downloads; detail carries the Keep-local, missing-Groq-key and fallback-model notices |
-| `benchmarking` | false | `pipeline.rs:1238-1241` (Windows, GPU on, no verdict yet) | one-time GPU vs CPU speed test ([app-models-gpu](app-models-gpu.md)) |
+| `benchmarking` | false | `pipeline.rs:1238-1241` (Windows, not "CPU only") | choosing the GPU, with its one-time speed test ([app-models-gpu](app-models-gpu.md)) |
 | `preparing-audio` | false | `pipeline.rs:461` | resample to 16 kHz into scratch |
 | `transcribing` | false | `pipeline.rs:520-526`, `:540-546`, `:624`; progress via `transcribe_detail` (`pipeline.rs:932-956`) | `cloud 42%`, `your microphone (GPU 42%)`, `cloud 40%, waiting for cloud quota (~3m)`, or a failover notice |
 | `diarizing` | false | `pipeline.rs:565`, `:643`, `:848` | |
@@ -83,8 +86,9 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `asr.max_quality` | R/W | No | large-v3 instead of the tier default |
 | `asr.auto_transcribe` | R (`asr_commands.rs:305`)/W | No | the frontend calls `transcribe_meeting` on stop when true |
 | `asr.language` (`language::SETTING_KEY`) | R (`language.rs`, `run_with`, `model_cleanup`), W (`set_asr_settings`) | No | Default spoken language: `en` (also when unset), `hi-en` (Hindi + English), `auto` or a language code (`fly_asr::language`). `meetings.language` overrides it for one meeting and `transcription_jobs.language` for one run; `run_with` writes the language used to the meeting when the transcript is saved. `hi-en` never goes to Groq or Parakeet and never uses the small model (`hw::model_for_language`) |
-| `asr.use_gpu` (`gpu::USE_GPU_KEY`) | R/W | No | GPU switch. Turning it off then on clears `asr.gpu_bench` (`asr_commands.rs:372-377`) |
-| `asr.gpu_bench` (`gpu::BENCH_KEY`) | R; W via `gpu::record_runtime_failure` after a GPU tier failure (`pipeline.rs:670-673`) | No | per-model GPU/CPU verdict; `cpu` pins the chain to CPU (`pipeline.rs:1313-1315`) |
+| `asr.gpu_device`, `asr.use_gpu` (`gpu::choice`) | R/W | No | which GPU, Automatic or CPU only; see [app-models-gpu](app-models-gpu.md) |
+| `asr.gpu_failures`, `asr.gpu_tests` | W via `GuardedAsr::record_gpu_outcome` after a run (speed-test failures too), and the speed test in `gpu::plan` | No | per GPU and model |
+| `asr.gpu_bench` (`gpu::BENCH_KEY`) | R; W via `gpu::record_runtime_failure` on macOS | No | a failed model is pinned to the CPU |
 | `hw.cache` (`hw::CACHE_KEY`) | R/W (`asr_commands.rs:255-271`) | No | cached hardware profile |
 | `asr.engine` (`pipeline::ENGINE_SETTING_KEY`) | R only (`run_with`) | No | Internal engine selector (#86). `parakeet` leads with Parakeet tiers on the fully local path, for English only. No Settings row and no command writes it; the harness and hardware tests set it. The environment variable `FLYONTHEWALL_ASR_ENGINE` wins over it. |
 | `asr.xtalk_window_ms` (`pipeline::XTALK_WINDOW_SETTING_KEY`) | R only | No | Internal override of the cross-talk dedup window, for engine re-tuning (#86). No writer in the app. |
@@ -107,7 +111,7 @@ A cancel request stays until it's honoured: `run_with` doesn't clear it, so an a
 
 **Recording first.** `pipeline::beside_recording` runs the pipeline, re-diarize and import conversion as background work: every 500 ms it passes "is a capture active" to `fly_sidecar::StepAside`, which drops running sidecars to idle priority and back. The pipeline itself stops with `PAUSED_MARKER` before heavy local steps and, through `GuardedAsr::transcribe`, between the batches of a LOCAL engine; a cloud engine carries on. The diarization sidecar is let finish and its result saved. `scheduler::settle` turns the marker into `Tick::Paused`: the job goes to the front of the queue and the next run resumes from the checkpoints. It isn't a failure (no attempt counted) and isn't a cancel (a cancel that lands at the same moment wins).
 
-**Diarization beside transcription.** `transcribe_and_diarize` runs the two at the same time when the run starts on a GPU or cloud engine, one after the other when it starts on the CPU. If the engine then fails over to the CPU, they share the cores until diarization is done. A failure or a cancel on either side drops the other (and its sidecar). When a recording pauses the transcription, the diarization sidecar is let finish; the UI gets a `waiting` event while the run keeps its busy marker, and if the recording ends first, the transcription resumes at once.
+**Diarization beside transcription.** `transcribe_and_diarize` runs the two at the same time when the run starts on a GPU or cloud engine, one after the other when it starts on the CPU. If the engine then fails over to the CPU, they share the cores until diarization is done. A failure or a cancel on either side drops the other (and its sidecar). GPU failures until then are still recorded (`and_judge_gpus`, the only caller of `record_gpu_outcome` besides `pin_failed_gpu`). When a recording pauses the transcription, the diarization sidecar is let finish; the UI gets a `waiting` event while the run keeps its busy marker, and if the recording ends first, the transcription resumes at once.
 
 A job's row and its `waiting` marker change under one hold of the storage lock (`pause`, `tell_the_queue`, `mark_if_queued`, `cancel`). A marker with no job behind it would keep the meeting from being purged and "Delete all my data" from running until a restart. Lock order: `storage`, then `pipeline_stage` or `cancel_requests`.
 
@@ -141,11 +145,12 @@ Engine routing (`pipeline.rs:319-451`, `pipeline.rs:1138-1307`):
 |---|---|
 | Groq allowed and key stored | Groq (resume, local spillover = best local tier) → local tiers below. If the local model can't be ensured, Groq runs alone. |
 | Groq on but no key, or Keep local | local tiers, with a visible notice |
-| Windows + GPU on + benchmark verdict `gpu` | `whisper.cpp-vulkan` → CPU build |
+| Windows, Automatic | `whisper.cpp-vulkan` on each GPU that beat the CPU, fastest first → CPU build |
+| Windows, a named GPU | `whisper.cpp-vulkan` on that GPU → CPU build |
 | Apple Silicon + GPU on + not pinned | `whisper.cpp-metal` → forced CPU |
 | otherwise | CPU (`-ng` when the GPU switch is off) |
 
-A GPU tier failure pins that model to CPU for later meetings. A cloud failure never pins (`pipeline.rs:1075-1077`). A cancel never fails over (`pipeline.rs:1072-1074`).
+A GPU tier failure is recorded (`GuardedAsr::record_gpu_outcome`): on macOS it pins that model to the CPU, on Windows only repeated ones pause that GPU ([app-models-gpu](app-models-gpu.md)). A cloud failure never pins (`pipeline.rs:1075-1077`). A cancel never fails over (`pipeline.rs:1072-1074`).
 
 ### External processes
 `whisper-cli` (CPU, Vulkan or Metal) and `sherpa-onnx-offline-speaker-diarization`, launched through [fly-asr](fly-asr.md) and [fly-diarize](fly-diarize.md) at below-normal priority with `sidecar_threads()` = half the logical CPUs, clamped 2–8 (`pipeline.rs:139-144`). The GPU benchmark (`gpu::plan`) runs `whisper-cli` twice on a sample cut from the recording.

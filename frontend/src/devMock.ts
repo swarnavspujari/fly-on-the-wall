@@ -25,8 +25,14 @@
      fotwMockOllama = "missing" | "nomodel" → Settings › Ask and Enhance local
                                      model row: runtime not installed, or the
                                      configured model not downloaded
-     fotwMockGpuBench = "gpu" | "cpu" | "failed" → a stored GPU speed-test
-                                     verdict (Settings "Use the graphics card")
+     fotwMockGpu = "gpu" | "cpu" | "oom" | "failed" | "paused" | "missing" |
+                   "pending" | "none" | "mac" | "off-download" |
+                   "off-damaged" | "off-listing" | "off-failed"
+                                   → a state of Settings' "Transcription
+                                     hardware" row (default: two graphics
+                                     cards, not tested yet); "off-…" also
+                                     shows the "made on the CPU for now"
+                                     notice
      fotwMockUpdate = "available" | "fail" → the startup update check (5 s
                                      after load) finds v2.4.0; Update now hangs
                                      in "Downloading", or fails
@@ -122,7 +128,7 @@
    ============================================================ */
 
 import MODEL_TABLE from "./localModels.table.json";
-import { WHISPER_ENGINE_ID } from "./types";
+import { type GpuOff, type Hardware, WHISPER_ENGINE_ID } from "./types";
 import {
   customServerHost,
   providerVendor,
@@ -483,8 +489,10 @@ const mockLanguages: Record<string, string | null> = { m1: "en" };
 
 /** transcribe_meeting with a language: a short run, then the meeting has it. */
 let mockRerunTimers: number[] = [];
+let mockRunLanguage: { meetingId: string; language: string } | null = null;
 function mockRerun(meetingId: string, language: string) {
   for (const t of mockRerunTimers) window.clearTimeout(t);
+  mockRunLanguage = { meetingId, language };
   const stage = (stage: string, detail: string | null = null, done = false) =>
     mockEmit("pipeline:progress", { meeting_id: meetingId, stage, detail, done, error: null });
   const local = language === "hi-en" && (asrSettings.use_groq || asrSettings.tier === "cloud");
@@ -496,6 +504,7 @@ function mockRerun(meetingId: string, language: string) {
     () => stage("diarizing"),
     () => {
       mockLanguages[meetingId] = language;
+      mockRunLanguage = null;
       stage("done", null, true);
     },
   ];
@@ -761,15 +770,66 @@ templates = templates.map((t) => ({
   structure_hint: t.structure_hint || MOCK_TEMPLATE_HINTS[t.id] || "",
 }));
 
-// fotwMockGpuBench = "gpu" | "cpu" | "failed" seeds a stored speed-test verdict.
-function mockGpuBench() {
-  const v = typeof localStorage === "undefined" ? null : localStorage.getItem("fotwMockGpuBench");
-  if (v === "gpu") return { verdict: "gpu", reason: "", gpu_secs: 11, cpu_secs: 38, model_id: "x" };
-  if (v === "cpu") return { verdict: "cpu", reason: "", gpu_secs: 41, cpu_secs: 30, model_id: "x" };
-  if (v === "failed")
-    return { verdict: "cpu", reason: "failed", gpu_secs: null, cpu_secs: null, model_id: "x" };
-  return null;
+const mockGpu = typeof localStorage === "undefined" ? null : localStorage.getItem("fotwMockGpu");
+const MOCK_GPUS: Hardware["devices"] = [
+  {
+    id: "NVIDIA GeForce RTX 4060 Laptop GPU",
+    name: "NVIDIA GeForce RTX 4060 Laptop GPU",
+    kind: "dedicated",
+    memory_mb: 7948,
+  },
+  {
+    id: "Intel(R) Iris(R) Xe Graphics",
+    name: "Intel(R) Iris(R) Xe Graphics",
+    kind: "built_in",
+    memory_mb: 128,
+  },
+];
+function mockHardware(): Hardware {
+  const model_id = "ggml-large-v3-turbo-q5_0";
+  const device_id = MOCK_GPUS[0].id;
+  const tested = (gpu_wins: boolean) =>
+    MOCK_GPUS.map((d, i) => ({
+      device_id: d.id,
+      model_id,
+      gpu_wins,
+      gpu_secs: (gpu_wins ? 8 : 41) + i * 10,
+      cpu_secs: 38,
+    }));
+  const fault = (kind: "oom" | "other", paused = false): Hardware["fault"] => ({
+    device_id,
+    device_name: device_id,
+    model_id,
+    kind,
+    finished_on: "cpu",
+    paused,
+  });
+  const hw: Hardware = {
+    choice: mockGpu === "missing" ? "NVIDIA GeForce RTX 5090" : "auto",
+    lists_devices: mockGpu !== "mac",
+    detection: mockGpu === "pending" ? "pending" : "ready",
+    devices: ["pending", "none", "mac"].includes(mockGpu ?? "") ? [] : MOCK_GPUS,
+    tests: [],
+    paused: [],
+    fault: null,
+    off: mockGpu?.startsWith("off-")
+      ? {
+          cause: mockGpu.slice(4) as GpuOff["cause"],
+          device: mockGpu === "off-failed" ? device_id : null,
+        }
+      : null,
+  };
+  if (mockGpu === "gpu" || mockGpu === "cpu") hw.tests = tested(mockGpu === "gpu");
+  if (mockGpu === "oom") hw.fault = fault("oom");
+  if (mockGpu === "failed") hw.fault = fault("other");
+  if (mockGpu === "paused") {
+    hw.fault = fault("other", true);
+    hw.paused = [{ device_id, model_id }];
+  }
+  return hw;
 }
+
+let mockGpuOffDismissed = false;
 
 // An in-app engine install (download_model "whisper-bin") flips readiness.
 let mockEngineInstalled = false;
@@ -782,9 +842,8 @@ const asrSettings = {
   max_quality: false,
   has_groq_key: false,
   auto_transcribe: true,
-  use_gpu: true,
+  hardware: mockHardware(),
   gpu_available: true,
-  gpu_bench: mockGpuBench() as ReturnType<typeof mockGpuBench>,
   language: {
     value: "en",
     // English, the mixed mode and detection first, then by name (shortened)
@@ -966,16 +1025,16 @@ let mockCalendars = [
   { provider: "google", id: "team-cal", name: "Team events", primary: false, enabled: true },
 ];
 
-/** set_asr_settings, mirroring asr_commands.rs: GPU off→on clears the
- *  stored speed test; an empty key deletes it, null keeps it. */
+/** set_asr_settings, mirroring asr_commands.rs: a new hardware choice forgets
+ *  failures; an empty key deletes it, null keeps it. */
 function setAsrSettings(u: {
   tier: string;
   model_id: string | null;
   use_groq: boolean;
   max_quality: boolean;
   auto_transcribe: boolean;
-  use_gpu: boolean;
   language: string;
+  gpu_device: string;
   groq_key: string | null;
 }) {
   asrSettings.language = { ...asrSettings.language, value: u.language };
@@ -984,8 +1043,9 @@ function setAsrSettings(u: {
   asrSettings.use_groq = u.use_groq;
   asrSettings.max_quality = u.max_quality;
   asrSettings.auto_transcribe = u.auto_transcribe;
-  if (u.use_gpu && !asrSettings.use_gpu) asrSettings.gpu_bench = null;
-  asrSettings.use_gpu = u.use_gpu;
+  const hw = asrSettings.hardware;
+  if (u.gpu_device !== hw.choice)
+    Object.assign(hw, { choice: u.gpu_device, fault: null, paused: [], off: null });
   if (u.groq_key != null) asrSettings.has_groq_key = u.groq_key !== "";
   return null;
 }
@@ -1081,7 +1141,7 @@ function mockModelReport(): ModelStorageReport {
     const phrases: string[] = [];
     if (m.id === WHISPER_ENGINE_ID) phrases.push("transcribing on this computer");
     else if (m.id === "whisper-bin-vulkan") {
-      if (s.use_gpu) phrases.push("transcribing on the graphics card");
+      if (s.hardware.choice !== "cpu") phrases.push("transcribing on the graphics card");
     } else if (["sherpa-bin", "pyannote-seg", "campplus-embedding"].includes(m.id))
       phrases.push("telling speakers apart");
     else if (m.id === "ffmpeg") {
@@ -3037,6 +3097,8 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
     case "pipeline_failure":
       return mockPipelineFailures[String(args.meetingId)] ?? null;
     case "get_meeting_language":
+      // a run under way shows its own
+      if (mockRunLanguage?.meetingId === args.meetingId) return mockRunLanguage?.language;
       return mockLanguages[String(args.meetingId)] ?? null;
     case "set_meeting_language":
       if (mockFlag("fotwMockLanguageFails") === "1") throw new Error("busy");
@@ -3245,13 +3307,21 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
         : { active: false, note_id: null, elapsed_ms: 0 };
     case "get_asr_settings":
       // a copy, like a fresh IPC payload (the UI must not see later mutation)
-      // fotwMockNoGpu = "1" → a computer without a graphics card
       return JSON.parse(
         JSON.stringify({
           ...asrSettings,
-          gpu_expected: asrSettings.use_gpu && mockFlag("fotwMockNoGpu") !== "1",
+          gpu_expected:
+            asrSettings.hardware.choice !== "cpu" && asrSettings.hardware.devices.length > 0,
         }),
       );
+    case "retest_gpu":
+      Object.assign(asrSettings.hardware, { tests: [], paused: [], fault: null, off: null });
+      return null;
+    case "gpu_off_notice":
+      return mockGpuOffDismissed ? null : asrSettings.hardware.off;
+    case "dismiss_gpu_off_notice":
+      mockGpuOffDismissed = true;
+      return null;
     case "set_asr_settings":
       return setAsrSettings(args.update as Parameters<typeof setAsrSettings>[0]);
     case "get_llm_settings":

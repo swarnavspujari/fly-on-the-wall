@@ -243,13 +243,17 @@ where
             done_ms: 0,
             total_ms: total_speech_ms,
             quota_wait_ms: None,
+            decoded_now: false,
         });
     }
     for (i, (batch, progress)) in batches.iter().zip(progress).enumerate() {
         if let Some(done) = resumed.get(i) {
             language = language.or_else(|| done.language.clone());
             words.extend(done.words.iter().cloned());
-            on_progress(progress);
+            on_progress(crate::TranscribeProgress {
+                decoded_now: false,
+                ..progress
+            });
             continue;
         }
         // between batches is the cheap place to abort: everything decoded
@@ -524,5 +528,70 @@ mod tests {
         let again = run().await.unwrap();
         assert_eq!(again.words.len(), raw.words.len());
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), decoded);
+    }
+
+    /// The graphics card gives up (or a recording pauses the run) after a
+    /// batch: the engine that takes over, or the same one later, starts at the
+    /// next batch.
+    #[tokio::test]
+    async fn finished_batches_of_pieces_survive_a_failure_and_a_pause() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let rate = 16_000u32;
+        let mut samples = vec![0.0f32; 310 * rate as usize];
+        for (i, s) in samples[rate as usize * 2..].iter_mut().enumerate() {
+            *s = (i as f32 * 0.17).sin() * 0.4;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("t.wav");
+        fly_audio::mix::write_wav_mono_16(&wav, &samples, rate).unwrap();
+        let model = dir.path().join("m.bin");
+        std::fs::write(&model, b"m").unwrap();
+        let opts = TranscribeOptions {
+            language: Some("hi-en".into()),
+            ..Default::default()
+        };
+        // decodes until `works` batches are done, then fails
+        let run = |works: usize, stop_after: usize| {
+            let (wav, model, opts) = (&wav, &model, &opts);
+            async move {
+                let done = AtomicUsize::new(0);
+                let result = transcribe_in_pieces(
+                    "whisper.cpp",
+                    model,
+                    wav,
+                    opts,
+                    true,
+                    "1",
+                    &|_| {},
+                    &|| done.load(SeqCst) >= stop_after,
+                    |pieces, _| {
+                        let ok = done.load(SeqCst) < works;
+                        done.fetch_add(usize::from(ok), SeqCst);
+                        async move {
+                            if !ok {
+                                return Err(AsrError::Engine("device lost".into()));
+                            }
+                            let silent = RawTranscript {
+                                language: None,
+                                words: vec![],
+                                segments: vec![],
+                            };
+                            Ok(vec![silent; pieces.len()])
+                        }
+                    },
+                )
+                .await;
+                (result.map(|_| ()), done.into_inner())
+            }
+        };
+        let (failed, done) = run(1, 99).await;
+        assert!(matches!(failed, Err(AsrError::Engine(_))));
+        assert_eq!(done, 1);
+        let (paused, done) = run(99, 1).await;
+        assert!(matches!(paused, Err(AsrError::Cancelled)));
+        assert_eq!(done, 1);
+        let (finished, done) = run(99, 99).await;
+        assert!(finished.is_ok());
+        assert_eq!(done, 1, "only the batch that was left");
     }
 }
