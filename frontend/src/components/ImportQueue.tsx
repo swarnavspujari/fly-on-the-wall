@@ -182,7 +182,8 @@ export default function ImportQueue({
         : pipeStage === "transcribing"
           ? (rollingStatus(supported, staged.boundaries_ms, pipeDetail) ??
             RUNNING_LABELS.transcribing)
-          : ((pipeStage && RUNNING_LABELS[pipeStage]) ??
+          : (((pipeStage === "waiting" && pipeDetail) ||
+              (pipeStage && RUNNING_LABELS[pipeStage])) ??
             (converting != null ? "Preparing audio…" : "Starting…"));
 
   // 1-based position among the transcribable rows (error rows show "!")

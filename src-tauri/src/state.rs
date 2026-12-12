@@ -33,6 +33,10 @@ pub struct AppState {
     /// language (`scheduler::restart_in`): the worker queues them again when
     /// the run ends.
     pub restart_requests: Mutex<std::collections::HashMap<String, String>>,
+    /// Meetings whose transcription, paused right now, had already fallen back
+    /// from the cloud to this computer: resumed, it goes on here instead of
+    /// waiting for the cloud to fail again. In memory only.
+    pub cloud_gave_up: Mutex<std::collections::HashSet<String>>,
     /// At most one screen capture at a time.
     pub screen: Mutex<Option<ActiveScreenRecording>>,
     /// Nudges the transcription queue worker (job enqueued, recording
@@ -215,6 +219,7 @@ impl AppState {
             pipeline_stage: Mutex::new(HashMap::new()),
             cancel_requests: Mutex::new(std::collections::HashSet::new()),
             restart_requests: Mutex::new(std::collections::HashMap::new()),
+            cloud_gave_up: Mutex::new(std::collections::HashSet::new()),
             screen: Mutex::new(None),
             jobs_notify: tokio::sync::Notify::new(),
             ollama: Mutex::new(None),

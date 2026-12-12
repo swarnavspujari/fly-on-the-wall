@@ -47,6 +47,7 @@ function render(
   onTranscribe: () => void,
   onRerun: () => void,
   segments: Transcript["segments"] = transcript.segments,
+  run: { stage: string; detail: string | null } = { stage: "", detail: null },
 ) {
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -57,8 +58,8 @@ function render(
         meeting={meeting}
         transcript={{ ...transcript, segments }}
         cleaned={null}
-        stage={null}
-        stageDetail={null}
+        stage={run.stage || null}
+        stageDetail={run.detail}
         modelProgress={null}
         pipelineError={null}
         engine={{ installed: true, managed: true }}
@@ -75,6 +76,38 @@ function render(
     ),
   );
 }
+
+describe("TranscriptPanel › stage line", () => {
+  it("a waiting run says only what it is waiting for", () => {
+    render(
+      () => {},
+      () => {},
+      undefined,
+      { stage: "waiting", detail: "Waiting for the recording to finish" },
+    );
+    expect(host!.textContent?.trim()).toBe("Waiting for the recording to finish");
+  });
+
+  it("without a reason it falls back to the general line", () => {
+    render(
+      () => {},
+      () => {},
+      undefined,
+      { stage: "waiting", detail: null },
+    );
+    expect(host!.textContent).toContain("Waiting to transcribe (recording comes first)");
+  });
+
+  it("other stages keep label and detail", () => {
+    render(
+      () => {},
+      () => {},
+      undefined,
+      { stage: "transcribing", detail: "GPU 42%" },
+    );
+    expect(host!.textContent).toContain("Transcribing— GPU 42%");
+  });
+});
 
 describe("TranscriptPanel", () => {
   it("leaves the re-run question to the note, and starts nothing itself", async () => {

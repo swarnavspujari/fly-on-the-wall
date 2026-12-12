@@ -3,8 +3,11 @@
 //! A dropped or degraded recording is unrecoverable; transcription can always
 //! happen later. So the full pipeline never STARTS while any capture is
 //! active — jobs queue up (persistently, see fly-storage jobs.rs) and a
-//! single worker drains them one at a time once recording ends. Serializing
-//! jobs also means at most one whisper/sherpa sidecar set runs at once.
+//! single worker drains them one at a time once recording ends. One that is
+//! already running when a capture starts stops at its next safe point
+//! ([`Tick::Paused`]) and carries on from its checkpoints afterwards.
+//! Serializing jobs also means at most one whisper/sherpa sidecar set runs at
+//! once.
 //!
 //! The queue is keyed by meeting id only; `pipeline::run_with` resolves the
 //! recording files from the meeting row at execution time.
@@ -13,6 +16,8 @@
 //! part of that queue's work. The worker only queues it (`ai_queue`) and
 //! starts the next job; a second worker runs the passes one at a time. A slow
 //! or runaway model therefore delays the pass behind it, never a transcription.
+//! When the model runs on this computer, a pass also makes way for a recording
+//! and for a transcription, and picks up where it stopped (`AiQueue`).
 //!
 //! `tick` and `handle_tick` are the tauri-free core (like
 //! `pipeline::run_with`) so tests can drive scheduling decisions without a
@@ -32,6 +37,10 @@ use crate::state::AppState;
 pub const MAX_ATTEMPTS: u32 = 3;
 /// Queue stage surfaced to the UI while a job waits its turn.
 pub const WAITING_STAGE: &str = "waiting";
+/// Detail of the "waiting" stage while a recording holds the queue.
+pub const WAITING_FOR_RECORDING: &str = "Waiting for the recording to finish";
+/// The same while another meeting is being transcribed.
+const WAITING_FOR_TURN: &str = "Waiting for the transcript before it";
 /// Pause after a failed attempt so a transient fault (e.g. a download
 /// hiccup) gets breathing room before the retry.
 const RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -49,6 +58,9 @@ pub enum Tick {
     /// The run stopped because the user asked it to (note deleted, import
     /// cancelled): job row already removed, nothing to retry or surface.
     Cancelled(String),
+    /// The run made way for a recording that started: the job is back at the
+    /// front of the queue, with everything finished so far on disk.
+    Paused(String),
     Retrying {
         meeting_id: String,
         attempts: u32,
@@ -90,7 +102,12 @@ pub fn enqueue_in(
         if state.ai_queue.remove_pending(meeting_id) {
             persist_ai_queue(state);
         }
-        mark_waiting(state, on_stage, meeting_id, None);
+        let detail = if recording_active(state) {
+            Some(WAITING_FOR_RECORDING.to_string())
+        } else {
+            transcribing(state).then(|| WAITING_FOR_TURN.to_string())
+        };
+        mark_if_queued(state, on_stage, meeting_id, detail);
     }
     state.jobs_notify.notify_one();
     Ok(())
@@ -180,6 +197,11 @@ fn cancelled_failure(error: &str) -> bool {
     error.contains(fly_asr::CANCELLED_MARKER)
 }
 
+/// True when the pipeline stopped to make way for a recording.
+fn paused_failure(error: &str) -> bool {
+    error == pipeline::PAUSED_MARKER
+}
+
 /// True while a cancel for `meeting_id` is waiting to be honoured. A run
 /// that fails for another reason after the user cancelled (a network error
 /// mid-ASR, say) ends as cancelled, not as a retry.
@@ -229,15 +251,42 @@ pub async fn tick(
     set_job_state(state, |s| s.mark_transcription_running(&meeting_id));
     // clear the "waiting" marker so run_with's per-meeting guard can pass
     state.pipeline_stage.lock().unwrap().remove(&meeting_id);
+    tell_the_queue(state, on_stage, WAITING_FOR_TURN);
 
-    match pipeline::run_with(state, on_stage, on_model, &meeting_id).await {
+    let outcome = pipeline::run_with(state, on_stage, on_model, &meeting_id).await;
+    settle(state, on_stage, &meeting_id, job.attempts, outcome)
+}
+
+/// Record how a run ended on its job, and name the outcome.
+fn settle(
+    state: &AppState,
+    on_stage: StageSink<'_>,
+    meeting_id: &str,
+    attempts: u32,
+    outcome: Result<fly_core::Transcript, String>,
+) -> Tick {
+    let meeting_id = meeting_id.to_string();
+    if !matches!(&outcome, Err(e) if paused_failure(e)) {
+        state.cloud_gave_up.lock().unwrap().remove(&meeting_id);
+    }
+    if matches!(&outcome, Err(e) if paused_failure(e)) && pause(state, on_stage, &meeting_id) {
+        tracing::info!(meeting_id, "transcription paused for a recording");
+        tell_the_queue(state, on_stage, WAITING_FOR_RECORDING);
+        return Tick::Paused(meeting_id);
+    }
+    match outcome {
         Ok(_) => {
             // a cancel that landed after the last batch poll is moot now
             state.cancel_requests.lock().unwrap().remove(&meeting_id);
             set_job_state(state, |s| s.mark_transcription_done(&meeting_id));
             Tick::Completed(meeting_id)
         }
-        Err(error) if cancelled_failure(&error) || cancel_pending(state, &meeting_id) => {
+        // (a pause that was refused is a cancel, or a job deleted meanwhile)
+        Err(error)
+            if cancelled_failure(&error)
+                || paused_failure(&error)
+                || cancel_pending(state, &meeting_id) =>
+        {
             tracing::info!(meeting_id, "transcription cancelled");
             state.pipeline_stage.lock().unwrap().remove(&meeting_id);
             state.cancel_requests.lock().unwrap().remove(&meeting_id);
@@ -247,7 +296,7 @@ pub async fn tick(
         Err(error) => {
             tracing::error!(meeting_id, error = %error, "transcription pipeline failed");
             state.pipeline_stage.lock().unwrap().remove(&meeting_id);
-            let attempts = job.attempts + 1;
+            let attempts = attempts + 1;
             let permanent = permanent_failure(&error);
             if attempts < MAX_ATTEMPTS && !permanent {
                 set_job_state(state, |s| {
@@ -313,17 +362,19 @@ async fn handle_tick(state: &AppState, on_stage: StageSink<'_>, tick: Tick) {
             error,
         } => {
             tracing::warn!(meeting_id, attempts, error = %error, "transcription retry queued");
-            mark_waiting(
+            mark_if_queued(
                 state,
                 on_stage,
                 &meeting_id,
-                Some(format!("retrying (attempt {attempts} failed)")),
+                Some(format!("Waiting to retry (attempt {attempts} failed)")),
             );
             tokio::time::sleep(RETRY_DELAY).await;
         }
         Tick::Cancelled(meeting_id) => {
             finish_cancelled(state, on_stage, &meeting_id);
         }
+        // the next tick finds the recording and waits for it
+        Tick::Paused(_) => {}
         Tick::GaveUp { meeting_id, error } => emit_final(on_stage, &meeting_id, Some(error)),
         Tick::Idle | Tick::RecordingActive => {
             let _ = tokio::time::timeout(IDLE_POLL, state.jobs_notify.notified()).await;
@@ -367,13 +418,17 @@ fn queue_ai_job(state: &AppState, on_stage: StageSink<'_>, job: AiJob) {
         on_stage(PipelineProgress {
             meeting_id,
             stage: "polishing".into(),
-            detail: None,
+            detail: recording_active(state).then(|| PASS_WAITS_FOR_RECORDING.to_string()),
             done: false,
             error: None,
         });
     }
     state.ai_queue.wake.notify_one();
 }
+
+/// Details of the "polishing" stage while a pass waits for the machine.
+const PASS_WAITS_FOR_RECORDING: &str = "paused until the recording finishes";
+const PASS_WAITS_FOR_TRANSCRIPT: &str = "paused until the next transcript is done";
 
 /// Re-extract a meeting's items in the AI worker's turn (after re-analyze or
 /// undo changed who said what): not under a pass of its own, not beside it.
@@ -484,8 +539,11 @@ fn spawn_ai_worker<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 ///
 /// Recording wins here too: passes can now queue up behind a slow one, and a
 /// model must not start eating CPU and GPU while a capture is running. They
-/// wait for it to end, like the transcription jobs do. (A pass already
-/// running carries on, as it always did.)
+/// wait for it to end, like the transcription jobs do. A pass already running
+/// when one starts is put back in front of the queue if the model runs on this
+/// computer, and carries on if it runs in the cloud. A transcription comes
+/// before a local model's pass in the same way: the two together are what
+/// fills a laptop's memory.
 ///
 /// A pass can be cancelled while it runs (`AiQueue::cancel_running`: its
 /// meeting is transcribed again or deleted, or all data is being erased). The
@@ -501,6 +559,10 @@ async fn run_next_ai_job(
     if recording_active(state) {
         return false;
     }
+    let local_model = crate::llm_commands::model_runs_here(state);
+    if local_model && (transcribing(state) || transcription_queued(state)) {
+        return false;
+    }
     let Some((job, running)) = state.ai_queue.next() else {
         return false;
     };
@@ -509,10 +571,40 @@ async fn run_next_ai_job(
     persist_ai_queue(state);
     // cleanup first, except after a speaker change: the text didn't change
     let cleanup = job.kind != AiJobKind::ExtractOnly;
+    let mut make_way = None;
     let finished = tokio::select! {
+        biased;
         _ = running.cancelled() => false,
         _ = ai_pass(state, on_stage, &job.meeting_id, on_skips, cleanup) => true,
+        why = machine_needed(state), if local_model => {
+            make_way = Some(why);
+            false
+        }
     };
+    if let Some(why) = make_way {
+        clear_polishing(state, &job.meeting_id);
+        if running.put_back() {
+            tracing::info!(meeting_id = %job.meeting_id, why, "AI pass put back");
+            if cleanup {
+                on_stage(PipelineProgress {
+                    meeting_id: job.meeting_id.clone(),
+                    stage: "polishing".into(),
+                    detail: Some(why.into()),
+                    done: false,
+                    error: None,
+                });
+            }
+            persist_ai_queue(state);
+            return true;
+        }
+        // cancelled in the same moment: over, like any cancelled pass
+        abandon_pass(state, &job.meeting_id);
+        state.ai_queue.answers.clear();
+        on_skips(crate::llm_commands::current_skips(state));
+        persist_ai_queue(state);
+        return true;
+    }
+    state.ai_queue.answers.clear();
     // A note deleted while its pass worked leaves the meeting for the pass
     // to purge (deleting skips a meeting that is busy), whether the pass
     // was cancelled in time or ran to its end.
@@ -551,14 +643,49 @@ async fn run_next_ai_job(
 /// note, the meeting itself, which deleting could not purge while the pass was
 /// working.
 fn abandon_pass(state: &AppState, meeting_id: &str) {
-    {
-        let mut stages = state.pipeline_stage.lock().unwrap();
-        if stages.get(meeting_id).map(String::as_str) == Some("polishing") {
-            stages.remove(meeting_id);
-        }
-    }
+    clear_polishing(state, meeting_id);
     crate::llm_commands::clear_skips(state, meeting_id);
     purge_if_orphaned(state, meeting_id);
+}
+
+/// Take back a pass's busy marker. Only ours: if the meeting was queued or
+/// started again meanwhile, the map says so and that must survive.
+fn clear_polishing(state: &AppState, meeting_id: &str) {
+    let mut stages = state.pipeline_stage.lock().unwrap();
+    if stages.get(meeting_id).map(String::as_str) == Some("polishing") {
+        stages.remove(meeting_id);
+    }
+}
+
+/// A transcription (or a speaker re-analysis) is running, whoever's it is.
+fn transcribing(state: &AppState) -> bool {
+    state
+        .pipeline_stage
+        .lock()
+        .unwrap()
+        .values()
+        .any(|stage| stage != WAITING_STAGE && stage != "polishing")
+}
+
+/// A transcription is about to start: asked of the stored queue, which is
+/// what the worker goes by.
+fn transcription_queued(state: &AppState) -> bool {
+    let storage = state.storage.lock().unwrap();
+    matches!(storage.next_transcription_job(), Ok(Some(_)))
+}
+
+/// Completes when something that comes before a local model's pass needs the
+/// machine, with what the note is told meanwhile.
+async fn machine_needed(state: &AppState) -> &'static str {
+    loop {
+        if recording_active(state) {
+            return PASS_WAITS_FOR_RECORDING;
+        }
+        if transcribing(state) {
+            return PASS_WAITS_FOR_TRANSCRIPT;
+        }
+        tokio::time::sleep(pipeline::STEP_ASIDE_POLL).await;
+    }
 }
 
 /// Purge the meeting if its note is gone (a note deleted while the meeting was
@@ -697,12 +824,13 @@ fn take_consent_rerun(state: &AppState) -> Vec<String> {
 /// See [`take_consent_rerun`]: not while it's being transcribed, and not
 /// over a held transcription failure.
 fn consent_rerun_allowed(state: &AppState, meeting_id: &str) -> bool {
-    !state
-        .pipeline_stage
-        .lock()
-        .unwrap()
-        .contains_key(meeting_id)
-        && last_failure(state, meeting_id).is_none()
+    // in this order: the marker's lock is never held while taking storage's
+    last_failure(state, meeting_id).is_none()
+        && !state
+            .pipeline_stage
+            .lock()
+            .unwrap()
+            .contains_key(meeting_id)
 }
 
 /// Why this meeting's transcription last gave up: the error of a job parked
@@ -739,20 +867,23 @@ pub fn cancel(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> Re
     if state.ai_queue.remove_pending(meeting_id) {
         persist_ai_queue(state);
     }
-    let running = {
-        let stages = state.pipeline_stage.lock().unwrap();
-        matches!(stages.get(meeting_id).map(String::as_str), Some(s) if s != WAITING_STAGE)
-    };
-    if running {
-        state
-            .cancel_requests
-            .lock()
-            .unwrap()
-            .insert(meeting_id.to_string());
-        return Ok(true);
-    }
     let had_job = {
+        // One hold of the storage lock for the look and the act, against the
+        // worker putting a paused run back in the queue (`pause`): either it
+        // sees this cancel, or this sees the queued job.
         let storage = state.storage.lock().unwrap();
+        let running = {
+            let stages = state.pipeline_stage.lock().unwrap();
+            matches!(stages.get(meeting_id).map(String::as_str), Some(s) if s != WAITING_STAGE)
+        };
+        if running {
+            state
+                .cancel_requests
+                .lock()
+                .unwrap()
+                .insert(meeting_id.to_string());
+            return Ok(true);
+        }
         let job = storage
             .transcription_job(meeting_id)
             .map_err(|e| e.to_string())?;
@@ -845,12 +976,7 @@ async fn polish_within(
             )
         }
     }
-    // Clear only OUR marker: if the user re-enqueued this meeting while the
-    // polish ran, the map now says "waiting" and that must survive.
-    let mut stages = state.pipeline_stage.lock().unwrap();
-    if stages.get(meeting_id).map(String::as_str) == Some("polishing") {
-        stages.remove(meeting_id);
-    }
+    clear_polishing(state, meeting_id);
 }
 
 /// Surface an intermediate stage owned by the scheduler (not the pipeline):
@@ -901,6 +1027,54 @@ pub fn stage_emitter<R: tauri::Runtime>(
 
 pub(crate) fn recording_active(state: &AppState) -> bool {
     state.recording.lock().unwrap().is_some() || state.screen.lock().unwrap().is_some()
+}
+
+/// Tell every queued meeting what it is waiting for now. Under the storage
+/// lock from the look to the mark (and the event): a meeting cancelled or
+/// deleted in between would be left marked as waiting with no job behind it,
+/// which blocks its purge and "Delete all my data" until a restart.
+fn tell_the_queue(state: &AppState, on_stage: StageSink<'_>, why: &str) {
+    let storage = state.storage.lock().unwrap();
+    for id in storage.queued_transcription_ids().unwrap_or_default() {
+        mark_waiting(state, on_stage, &id, Some(why.to_string()));
+    }
+}
+
+/// Put a run that made way for a recording back at the front of the queue,
+/// unless it was cancelled (or its job deleted) meanwhile; false then.
+fn pause(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> bool {
+    let storage = state.storage.lock().unwrap();
+    if cancel_pending(state, meeting_id) {
+        return false;
+    }
+    match storage.pause_transcription(meeting_id) {
+        Ok(true) => {
+            let why = WAITING_FOR_RECORDING.to_string();
+            mark_waiting(state, on_stage, meeting_id, Some(why));
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            // still paused, not cancelled (that would delete the job): the
+            // next start of the app finds it running and queues it again
+            tracing::error!(meeting_id, error = %e, "pausing the transcription job failed");
+            true
+        }
+    }
+}
+
+/// Mark a meeting as waiting if its job (still) is: see [`tell_the_queue`].
+fn mark_if_queued(
+    state: &AppState,
+    on_stage: StageSink<'_>,
+    meeting_id: &str,
+    detail: Option<String>,
+) {
+    let storage = state.storage.lock().unwrap();
+    let job = storage.transcription_job(meeting_id).ok().flatten();
+    if job.is_some_and(|j| j.status == fly_storage::JOB_QUEUED) {
+        mark_waiting(state, on_stage, meeting_id, detail);
+    }
 }
 
 fn mark_waiting(
@@ -1954,6 +2128,250 @@ mod tests {
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), worker).await })
             .expect("stopped")
             .unwrap();
+    }
+
+    // ------------------------------------------------ making way
+
+    fn start_recording(state: &AppState) {
+        *state.recording.lock().unwrap() = Some(crate::recording::ActiveRecording {
+            session: Box::new(FakeSession),
+            meeting_id: "live".into(),
+            note_id: "n".into(),
+            live_stop: None,
+        });
+    }
+
+    /// A pass on a hung local model, running, and what it takes to interrupt
+    /// it: `interrupt` must get it put back with its start given back, its
+    /// request dropped and nothing left standing.
+    fn a_running_local_pass_is_put_back(interrupt: impl Fn(&AppState), why: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, model) = state_with_hung_model(dir.path());
+        let state = std::sync::Arc::new(state);
+        let id = meeting_with_transcript(&state);
+        let details = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let details = details.clone();
+            move |p: PipelineProgress| details.lock().unwrap().push((p.stage, p.detail))
+        };
+        queue_ai_pass(&state, &sink, &id, AiJobKind::AfterTranscription);
+        state
+            .ai_queue
+            .push(AiJob::new("later", AiJobKind::AfterTranscription));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let worker = rt.spawn({
+            let state = state.clone();
+            async move { run_next_ai_job(&state, &sink, &|_| {}, &|| {}).await }
+        });
+        model
+            .accepted
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        assert_eq!(job_attempts(&state, &id), Some(1));
+
+        interrupt(&state);
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), worker).await })
+            .expect("it makes way within a moment")
+            .unwrap();
+        model
+            .hung_up
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the model stops generating");
+        assert_eq!(
+            state.ai_queue.snapshot()[0].meeting_id,
+            id,
+            "first in the queue, ahead of passes that never started"
+        );
+        assert!(!state.ai_queue.is_running(&id));
+        assert_eq!(job_attempts(&state, &id), Some(0), "saved, and not charged");
+        assert_eq!(stage_of(&state, &id), None);
+        let last = details.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last, ("polishing".into(), Some(why.into())));
+        // and it doesn't start again while that lasts
+        let quiet = |_: PipelineProgress| {};
+        assert!(!rt.block_on(run_next_ai_job(&state, &quiet, &|_| {}, &|| {})));
+        assert_eq!(state.ai_queue.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn a_recording_puts_back_a_running_local_pass() {
+        a_running_local_pass_is_put_back(start_recording, PASS_WAITS_FOR_RECORDING);
+    }
+
+    #[test]
+    fn a_transcription_puts_back_another_meetings_local_pass() {
+        a_running_local_pass_is_put_back(
+            |state| {
+                let mut stages = state.pipeline_stage.lock().unwrap();
+                stages.insert("other".into(), "transcribing".into());
+            },
+            PASS_WAITS_FOR_TRANSCRIPT,
+        );
+    }
+
+    /// The transcriptions come first: a local pass doesn't load its model in
+    /// the moment between two of them. A cloud model costs nothing here.
+    #[test]
+    fn a_local_pass_waits_for_queued_transcriptions_and_a_cloud_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (_events, sink) = collecting();
+        let id = meeting_with_transcript(&state);
+        queue_ai_pass(&state, &sink, &id, AiJobKind::AfterTranscription);
+        let next = real_meeting(&state);
+        enqueue(&state, &sink, &next).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(crate::llm_commands::model_runs_here(&state), "Ollama");
+        assert!(!rt.block_on(run_next_ai_job(&state, &sink, &|_| {}, &|| {})));
+        assert!(state.ai_queue.is_pending(&id));
+        refusing_provider(&state);
+        assert!(!crate::llm_commands::model_runs_here(&state));
+        assert!(rt.block_on(run_next_ai_job(&state, &sink, &|_| {}, &|| {})));
+    }
+
+    /// A pause is neither a failure nor a retry: same attempts, first in the
+    /// queue, and "waiting" with the reason, for the paused meeting and for
+    /// those behind it. It is in the database, so a quit or a crash while
+    /// paused changes nothing.
+    #[test]
+    fn a_paused_transcription_waits_at_the_front_of_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paused, behind) = {
+            let state = test_state(dir.path());
+            let quiet = |_: PipelineProgress| {};
+            let (paused, behind) = (real_meeting(&state), real_meeting(&state));
+            enqueue(&state, &quiet, &behind).unwrap();
+            enqueue(&state, &quiet, &paused).unwrap();
+            set_job_state(&state, |s| s.requeue_transcription(&paused, 1, "boom"));
+            set_job_state(&state, |s| s.mark_transcription_running(&paused));
+            start_recording(&state);
+            let details = std::sync::Mutex::new(Vec::new());
+            let sink = |p: PipelineProgress| {
+                details
+                    .lock()
+                    .unwrap()
+                    .push((p.meeting_id, p.stage, p.detail))
+            };
+            let t = settle(
+                &state,
+                &sink,
+                &paused,
+                1,
+                Err(pipeline::PAUSED_MARKER.into()),
+            );
+            assert!(matches!(&t, Tick::Paused(id) if *id == paused), "{t:?}");
+            for id in [&paused, &behind] {
+                assert_eq!(stage_of(&state, id).as_deref(), Some(WAITING_STAGE));
+                assert!(details.lock().unwrap().contains(&(
+                    id.clone(),
+                    WAITING_STAGE.into(),
+                    Some(WAITING_FOR_RECORDING.into())
+                )));
+            }
+            // pressing Transcribe on it again changes nothing
+            enqueue(&state, &quiet, &paused).unwrap();
+            (paused, behind)
+        };
+        let state = test_state(dir.path());
+        recover(&state, &|_| {});
+        let storage = state.storage.lock().unwrap();
+        assert_eq!(
+            storage.queued_transcription_ids().unwrap(),
+            [&*paused, &*behind]
+        );
+        let job = storage.next_transcription_job().unwrap().unwrap();
+        assert_eq!((job.attempts, job.last_error), (1, None));
+    }
+
+    /// The user cancels (or deletes the note) in the moment the run stops for
+    /// a recording: it ends as cancelled, with nothing left marked as waiting.
+    /// A marker without a job would keep the meeting from being purged, and
+    /// "Delete all my data" from running, until a restart.
+    #[test]
+    fn a_cancel_in_the_moment_of_a_pause_leaves_nothing_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let quiet = |_: PipelineProgress| {};
+        for job_already_gone in [false, true] {
+            let id = real_meeting(&state);
+            enqueue(&state, &quiet, &id).unwrap();
+            set_job_state(&state, |s| s.mark_transcription_running(&id));
+            if job_already_gone {
+                set_job_state(&state, |s| s.delete_transcription_job(&id));
+            } else {
+                let mut stages = state.pipeline_stage.lock().unwrap();
+                stages.insert(id.clone(), "transcribing".into());
+                drop(stages);
+                assert!(cancel(&state, &quiet, &id).unwrap());
+            }
+            let paused = Err(pipeline::PAUSED_MARKER.into());
+            let t = settle(&state, &quiet, &id, 0, paused);
+            assert!(matches!(t, Tick::Cancelled(_)), "{t:?}");
+            assert_eq!(stage_of(&state, &id), None);
+            let storage = state.storage.lock().unwrap();
+            assert!(storage.transcription_job(&id).unwrap().is_none());
+        }
+    }
+
+    /// The same for the meetings queued behind it, with the two racing.
+    #[test]
+    fn telling_the_queue_never_revives_a_cancelled_meeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let quiet = |_: PipelineProgress| {};
+        for _ in 0..150 {
+            let ids: Vec<String> = (0..4).map(|n| format!("m{n}")).collect();
+            for id in &ids {
+                enqueue(&state, &quiet, id).unwrap();
+            }
+            std::thread::scope(|s| {
+                s.spawn(|| tell_the_queue(&state, &quiet, WAITING_FOR_RECORDING));
+                s.spawn(|| ids.iter().for_each(|id| drop(cancel(&state, &quiet, id))));
+            });
+            let left = state.pipeline_stage.lock().unwrap().clone();
+            assert!(left.is_empty(), "marked with no job behind it: {left:?}");
+        }
+    }
+
+    /// A run that fell back from the cloud and is paused stays local when it
+    /// resumes; any other end forgets that.
+    #[test]
+    fn only_a_pause_remembers_that_the_cloud_gave_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let quiet = |_: PipelineProgress| {};
+        let id = real_meeting(&state);
+        for (error, kept) in [
+            (pipeline::PAUSED_MARKER, true),
+            ("whisper crashed", false),
+            (fly_asr::CANCELLED_MARKER, false),
+        ] {
+            enqueue(&state, &quiet, &id).unwrap();
+            state.cloud_gave_up.lock().unwrap().insert(id.clone());
+            settle(&state, &quiet, &id, 0, Err(error.into()));
+            assert_eq!(state.cloud_gave_up.lock().unwrap().contains(&id), kept);
+        }
+    }
+
+    /// Deleting the note of a paused transcription ends it on the spot: there
+    /// is no run to unwind.
+    #[test]
+    fn a_paused_transcription_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (events, sink) = collecting();
+        let id = real_meeting(&state);
+        enqueue(&state, &sink, &id).unwrap();
+        start_recording(&state);
+        settle(&state, &sink, &id, 0, Err(pipeline::PAUSED_MARKER.into()));
+        assert!(cancel(&state, &sink, &id).unwrap());
+        assert_eq!(
+            events.lock().unwrap().last(),
+            Some(&(id.clone(), "cancelled".to_string()))
+        );
+        assert_eq!(stage_of(&state, &id), None);
+        let storage = state.storage.lock().unwrap();
+        assert!(storage.transcription_job(&id).unwrap().is_none());
     }
 
     // ------------------------------------------------ the saved queue

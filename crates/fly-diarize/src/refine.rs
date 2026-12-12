@@ -121,6 +121,19 @@ impl VbxLab {
         embedding_model: &Path,
         threads: usize,
     ) -> Result<Self, String> {
+        Self::prepare_unless(samples_16k, init_turns, embedding_model, threads, &|| false)
+            .map(|lab| lab.expect("never asked to stop"))
+    }
+
+    /// [`prepare`](Self::prepare), given up (`Ok(None)`) as soon as `stop`
+    /// says so; asked before every embedding, i.e. every few milliseconds.
+    fn prepare_unless(
+        samples_16k: &[f32],
+        init_turns: &[SpeakerTurn],
+        embedding_model: &Path,
+        threads: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, String> {
         let (cuts, _keys) = cut_subsegments(init_turns);
         if cuts.is_empty() {
             return Err("no subsegments to embed (empty or too-short turns)".into());
@@ -131,6 +144,9 @@ impl VbxLab {
         let mut subsegs = Vec::with_capacity(cuts.len());
         let mut embs: Vec<Vec<f32>> = Vec::with_capacity(cuts.len());
         for (s, e, label) in cuts {
+            if stop() {
+                return Ok(None);
+            }
             let (a, b) = (
                 (s as usize * 16).min(samples_16k.len()),
                 (e as usize * 16).min(samples_16k.len()),
@@ -213,7 +229,7 @@ impl VbxLab {
             *p = p.max(1e-3);
         }
 
-        Ok(Self {
+        Ok(Some(Self {
             n_subsegs: subsegs.len(),
             subsegs,
             x,
@@ -221,7 +237,7 @@ impl VbxLab {
             n_init,
             phi,
             embed_secs,
-        })
+        }))
     }
 
     /// One VBx pass → refined speaker turns (+ iteration count).
@@ -241,15 +257,20 @@ impl VbxLab {
 }
 
 /// The full refinement step the engine runs: prepare + one pass with the
-/// shipped parameters.
+/// shipped parameters. `Ok(None)`: given up because `stop` said so.
 pub fn refine_with_vbx(
     samples_16k: &[f32],
     init_turns: &[SpeakerTurn],
     embedding_model: &Path,
     threads: usize,
     params: &VbxParams,
-) -> Result<Vec<SpeakerTurn>, String> {
-    let lab = VbxLab::prepare(samples_16k, init_turns, embedding_model, threads)?;
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Vec<SpeakerTurn>>, String> {
+    let Some(lab) =
+        VbxLab::prepare_unless(samples_16k, init_turns, embedding_model, threads, stop)?
+    else {
+        return Ok(None);
+    };
     let (turns, iters) = lab.run(params);
     tracing::info!(
         subsegments = lab.n_subsegs,
@@ -267,7 +288,7 @@ pub fn refine_with_vbx(
             .len(),
         "vbx refinement done"
     );
-    Ok(turns)
+    Ok(Some(turns))
 }
 
 /// Read a wav as 16 kHz mono f32 — the pipeline always hands the diarizer

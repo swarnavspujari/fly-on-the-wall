@@ -275,8 +275,7 @@ impl WhisperCppEngine {
             cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
 
-        let output = cmd
-            .output()
+        let output = fly_sidecar::output(&mut cmd)
             .await
             .map_err(|e| AsrError::Engine(format!("failed to launch whisper-cli: {e}")))?;
         log_device_lines(&String::from_utf8_lossy(&output.stderr));

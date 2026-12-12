@@ -20,6 +20,7 @@ use fly_core::{Speaker, Transcript};
 use fly_diarize::{DiarizationEngine, DiarizeOptions};
 use serde::Serialize;
 
+use crate::scheduler::recording_active;
 use crate::state::AppState;
 use crate::{gpu, hw, models};
 
@@ -99,6 +100,35 @@ fn diarize_refine() -> Option<fly_diarize::vbx::VbxParams> {
 /// gone from disk. The scheduler matches on this prefix to skip its retries.
 pub const ERR_NO_RECORDING_FILES: &str = "recording files not found on disk";
 
+/// The whole error of a run that stopped at a safe point because a recording
+/// started. Not a failure and not a cancel: the scheduler puts the job back
+/// at the front of the queue, and the next run carries on from the checkpoints.
+pub const PAUSED_MARKER: &str = "paused for a recording";
+
+/// How soon work that is already running notices a recording (like the
+/// embedding backlog's in-flight check).
+pub(crate) const STEP_ASIDE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Run `work` as background work: while a recording is active, the sidecars
+/// it starts drop to idle priority (`fly_sidecar::output`).
+pub(crate) async fn beside_recording<F: std::future::Future>(
+    state: &AppState,
+    work: F,
+) -> F::Output {
+    let flag = fly_sidecar::StepAside::default();
+    flag.set(recording_active(state));
+    let follow_the_recorder = async {
+        loop {
+            tokio::time::sleep(STEP_ASIDE_POLL).await;
+            flag.set(recording_active(state));
+        }
+    };
+    tokio::select! {
+        out = fly_sidecar::with_step_aside(flag.clone(), work) => out,
+        never = follow_the_recorder => never,
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct PipelineProgress {
     pub meeting_id: String,
@@ -155,7 +185,11 @@ pub async fn run_with(
     on_model: models::ProgressSink<'_>,
     meeting_id: &str,
 ) -> Result<Transcript, String> {
-    run_inner(state, on_stage, on_model, meeting_id, None, None).await
+    beside_recording(
+        state,
+        run_inner(state, on_stage, on_model, meeting_id, None, None),
+    )
+    .await
 }
 
 /// Accuracy-harness seam (not reachable from the app): the full pipeline
@@ -174,7 +208,40 @@ pub async fn run_with_asr_engine(
     asr: Box<dyn TranscriptionEngine>,
     diarizer: Option<Box<dyn DiarizationEngine>>,
 ) -> Result<Transcript, String> {
-    run_inner(state, on_stage, on_model, meeting_id, Some(asr), diarizer).await
+    beside_recording(
+        state,
+        run_inner(state, on_stage, on_model, meeting_id, Some(asr), diarizer),
+    )
+    .await
+}
+
+/// Heavy local work is about to start: not while a recording is running.
+fn pause_point(state: &AppState) -> Result<(), String> {
+    if recording_active(state) {
+        return Err(PAUSED_MARKER.into());
+    }
+    Ok(())
+}
+
+/// A GPU that failed mid-run gets pinned back to CPU so the next meeting (or
+/// this one, resumed after a pause) doesn't hit the same failure; toggling the
+/// setting re-tests. Not when the transcription itself failed (`error`): then
+/// the GPU may not be what's wrong.
+fn pin_failed_gpu(state: &AppState, asr: &GuardedAsr, error: Option<&String>) {
+    if error.is_some_and(|e| e != PAUSED_MARKER) {
+        return;
+    }
+    if let Some((model_id, why)) = asr.runtime_failure() {
+        let storage = state.storage.lock().unwrap();
+        gpu::record_runtime_failure(&storage, &model_id, &why);
+    }
+}
+
+fn diarize_error(e: fly_diarize::DiarizeError) -> String {
+    match e {
+        fly_diarize::DiarizeError::Paused => PAUSED_MARKER.into(),
+        e => e.to_string(),
+    }
 }
 
 async fn run_inner(
@@ -278,20 +345,28 @@ async fn run_inner(
         )
     };
 
+    let threads = sidecar_threads();
     // Diarization models are ALWAYS ensured — local on every tier (§6.3).
     emit_stage(state, on_stage, meeting_id, "ensuring-models", None);
-    let sherpa_exe = models::ensure_tool(
-        on_model,
-        &data_dir,
-        "sherpa-bin",
-        &["sherpa-onnx-offline-speaker-diarization"],
-        "install sherpa-onnx or report this platform in an issue",
-    )
-    .await?;
-    let seg_model = models::ensure(on_model, &data_dir, "pyannote-seg").await?;
-    let emb_model = models::ensure(on_model, &data_dir, "campplus-embedding").await?;
-
-    let threads = sidecar_threads();
+    let diarizer: Box<dyn DiarizationEngine> = match diarizer_override {
+        Some(d) => d,
+        None => Box::new(fly_diarize::sherpa::SherpaDiarizeEngine {
+            exe: models::ensure_tool(
+                on_model,
+                &data_dir,
+                "sherpa-bin",
+                &["sherpa-onnx-offline-speaker-diarization"],
+                "install sherpa-onnx or report this platform in an issue",
+            )
+            .await?,
+            segmentation_model: models::ensure(on_model, &data_dir, "pyannote-seg").await?,
+            embedding_model: models::ensure(on_model, &data_dir, "campplus-embedding").await?,
+            threads,
+            refine: diarize_refine(),
+            // a finished sidecar pass survives a pause or a restart
+            resume: true,
+        }),
+    };
 
     // Meetings are transcribed in a fixed language (the one chosen for this
     // run or meeting, else the "asr.language" setting, default English; "auto"
@@ -358,6 +433,10 @@ async fn run_inner(
         }
         key
     };
+    // Downloads may carry on beside a recording; the speed test below may not.
+    pause_point(state)?;
+    // Set when this run resumes one in which the cloud had already failed.
+    let cloud_gave_up = state.cloud_gave_up.lock().unwrap().contains(meeting_id);
     // The GPU speed test cuts its sample from whichever recording exists
     // (same pick order as the pipeline's inputs below).
     let sample_src: PathBuf = mic_wav
@@ -418,6 +497,7 @@ async fn run_inner(
                         // local engine below — long pacer waits decode that
                         // chunk locally, then return to the cloud
                         local_spillover: spillover,
+                        finished_only: cloud_gave_up,
                         ..fly_asr::groq::GroqEngine::new(key)
                     }) as Box<dyn TranscriptionEngine>,
                     label: Some("groq"),
@@ -431,6 +511,8 @@ async fn run_inner(
                 GuardedAsr::chain(vec![AsrTier {
                     engine: Box::new(fly_asr::groq::GroqEngine {
                         resume: true,
+                        // (with no local engine below, the cloud is asked
+                        // again whatever happened)
                         ..fly_asr::groq::GroqEngine::new(key)
                     }) as Box<dyn TranscriptionEngine>,
                     label: Some("groq"),
@@ -516,18 +598,9 @@ async fn run_inner(
         tiers.extend(whisper_tiers);
         GuardedAsr::chain(tiers)
     };
-    let diarizer: Box<dyn DiarizationEngine> = match diarizer_override {
-        Some(d) => d,
-        None => Box::new(fly_diarize::sherpa::SherpaDiarizeEngine {
-            exe: sherpa_exe,
-            segmentation_model: seg_model,
-            embedding_model: emb_model,
-            threads,
-            refine: diarize_refine(),
-        }),
-    };
 
     // ---- prepare 16 kHz mono inputs ----
+    pause_point(state)?;
     emit_stage(state, on_stage, meeting_id, "preparing-audio", None);
     // Intermediates (and their ASR checkpoints) live in the machine-local
     // scratch dir keyed by meeting id, never in the meeting's folder: a
@@ -555,15 +628,20 @@ async fn run_inner(
     };
 
     let align_opts = AlignOptions::default();
-    let mut heard_language = None;
+    let mut language = None;
     let mut channels: Vec<Vec<fly_core::TranscriptSegment>> = Vec::new();
     let mut speakers: Vec<Speaker> = Vec::new();
 
     // A GPU failure mid-transcription surfaces as a one-line detail and the
     // batch retries on CPU (GuardedAsr) — the meeting always gets its
     // transcript.
-    let on_fallback =
-        |detail: String| emit_stage(state, on_stage, meeting_id, "transcribing", Some(detail));
+    let on_fallback = |detail: String| {
+        if asr.cloud_gave_up() {
+            let mut gave_up = state.cloud_gave_up.lock().unwrap();
+            gave_up.insert(meeting_id.to_string());
+        }
+        emit_stage(state, on_stage, meeting_id, "transcribing", Some(detail));
+    };
 
     // Batch progress from the engine → a live "channel (engine 42%)" stage
     // detail naming the tier that is actually decoding. Percentages are
@@ -582,9 +660,12 @@ async fn run_inner(
     // id into `cancel_requests` (cleared when the meeting is queued afresh);
     // engines poll it between batches — checkpoints make the abort cheap.
     let cancelled = || state.cancel_requests.lock().unwrap().contains(meeting_id);
+    let capturing = || recording_active(state);
+    let pin_failed_gpu = |error: Option<&String>| pin_failed_gpu(state, &asr, error);
 
     if per_channel {
         let mic_16k = prep(mic_wav.as_ref().unwrap(), "mic.16k.wav")?;
+        pause_point(state)?;
         let sys_16k = prep(system_wav.as_ref().unwrap(), "system.16k.wav")?;
         intermediates.extend([mic_16k.clone(), sys_16k.clone()]);
 
@@ -602,11 +683,13 @@ async fn run_inner(
                 &on_fallback,
                 &progress_detail(Some("your microphone")),
                 &cancelled,
+                &capturing,
             )
-            .await?,
+            .await
+            .inspect_err(|e| pin_failed_gpu(Some(e)))?,
             "mic",
         );
-        heard_language = heard_language.or(mic_raw.language.clone());
+        language = language.or(mic_raw.language.clone());
 
         emit_stage(
             state,
@@ -622,12 +705,15 @@ async fn run_inner(
                 &on_fallback,
                 &progress_detail(Some("other participants")),
                 &cancelled,
+                &capturing,
             )
-            .await?,
+            .await
+            .inspect_err(|e| pin_failed_gpu(Some(e)))?,
             "system",
         );
-        heard_language = heard_language.or(sys_raw.language.clone());
+        language = language.or(sys_raw.language.clone());
 
+        pin_failed_gpu(None);
         // ASR checks between batches; catch a cancel that landed after the
         // last batch before spending minutes on diarization.
         if cancelled() {
@@ -639,11 +725,12 @@ async fn run_inner(
         let turns = if hint.just_you() {
             Vec::new()
         } else {
+            pause_point(state)?;
             fly_diarize::drop_dust_clusters(
                 diarizer
                     .diarize(&sys_16k, &diarize_opts(hint.system_clusters()))
                     .await
-                    .map_err(|e| e.to_string())?,
+                    .map_err(diarize_error)?,
             )
         };
 
@@ -717,12 +804,15 @@ async fn run_inner(
                 &on_fallback,
                 &progress_detail(None),
                 &cancelled,
+                &capturing,
             )
-            .await?,
+            .await
+            .inspect_err(|e| pin_failed_gpu(Some(e)))?,
             "mixed",
         );
-        heard_language = raw.language.clone();
+        language = raw.language.clone();
 
+        pin_failed_gpu(None);
         // ASR checks between batches; catch a cancel that landed after the
         // last batch before spending minutes on diarization.
         if cancelled() {
@@ -739,11 +829,12 @@ async fn run_inner(
             });
             channels.push(segments);
         } else {
+            pause_point(state)?;
             let turns = fly_diarize::drop_dust_clusters(
                 diarizer
                     .diarize(&track_16k, &diarize_opts(hint.mixed_clusters()))
                     .await
-                    .map_err(|e| e.to_string())?,
+                    .map_err(diarize_error)?,
             );
 
             emit_stage(state, on_stage, meeting_id, "aligning", None);
@@ -753,16 +844,9 @@ async fn run_inner(
         }
     }
 
-    // A GPU that failed mid-run gets pinned back to CPU so the next meeting
-    // doesn't hit the same failure (toggling the setting re-tests).
-    if let Some((model_id, error)) = asr.runtime_failure() {
-        let storage = state.storage.lock().unwrap();
-        gpu::record_runtime_failure(&storage, &model_id, &error);
-    }
-
     let transcript = Transcript {
         meeting_id: meeting_id.to_string(),
-        language: heard_language,
+        language,
         engine: asr.engine_id(),
         segments: merge_channel_segments(channels),
         speakers,
@@ -787,13 +871,13 @@ async fn run_inner(
         // Now, not when the run was asked for: a run that fails leaves the
         // meeting with its old transcript and that transcript's language.
         if let Some(spoken) = language::canonical(&spoken) {
-            storage
-                .set_meeting_language(meeting_id, Some(spoken))
-                .map_err(|e| e.to_string())?;
+            if let Err(e) = storage.set_meeting_language(meeting_id, Some(spoken)) {
+                tracing::warn!(meeting_id, error = %e, "couldn't save the meeting's language");
+            }
         }
     }
 
-    // 16 kHz intermediates and their ASR checkpoints are pure derived data —
+    // 16 kHz intermediates and their checkpoints are pure derived data —
     // drop them once the transcript is saved. (A failed run keeps both; the
     // retry resumes from the checkpoint and overwrites the intermediates.)
     for f in &intermediates {
@@ -801,6 +885,7 @@ async fn run_inner(
             tracing::warn!(file = %f.file_name().unwrap_or_default().to_string_lossy(), error = %e, "could not remove 16k intermediate");
         }
         let _ = std::fs::remove_file(fly_asr::checkpoint::checkpoint_path_for(f));
+        let _ = std::fs::remove_file(fly_diarize::checkpoint::checkpoint_path_for(f));
     }
     let _ = std::fs::remove_dir(&work_dir); // only once empty
 
@@ -839,7 +924,11 @@ pub async fn re_diarize_with(
         }
         stages.insert(meeting_id.to_string(), "starting".into());
     }
-    let result = re_diarize_inner(state, on_stage, on_model, meeting_id).await;
+    let result = beside_recording(
+        state,
+        re_diarize_inner(state, on_stage, on_model, meeting_id),
+    )
+    .await;
     state.pipeline_stage.lock().unwrap().remove(meeting_id);
     result
 }
@@ -900,6 +989,8 @@ async fn re_diarize_inner(
             embedding_model: emb_model,
             threads: sidecar_threads(),
             refine: diarize_refine(),
+            // the user is waiting for this one: it doesn't pause
+            resume: false,
         };
 
         let abs = |rel: &Option<String>| -> Option<PathBuf> {
@@ -1202,6 +1293,7 @@ fn without_markers(text: &str) -> String {
         crate::models::ENGINE_MISSING_MARKER,
         crate::models::DOWNLOAD_FAILED_MARKER,
         ERR_NO_RECORDING_FILES,
+        PAUSED_MARKER,
         fly_sidecar::NON_ASCII_PATH_MARKER,
     ];
     let mut out = text.to_string();
@@ -1270,11 +1362,21 @@ impl GuardedAsr {
         }
     }
 
+    /// The run started in the cloud and a local engine took over.
+    fn cloud_gave_up(&self) -> bool {
+        let active = &self.tiers[*self.active.lock().unwrap()];
+        !self.tiers[0].engine.is_local() && active.engine.is_local()
+    }
+
     /// (model_id, error) when a GPU tier failed during this run.
     fn runtime_failure(&self) -> Option<(String, String)> {
         self.gpu_failure.lock().unwrap().clone()
     }
 
+    /// `recording` stops a local engine between batches like a cancel, but
+    /// the error says so ([`PAUSED_MARKER`]). A cloud tier carries on: it
+    /// costs this computer next to nothing.
+    #[allow(clippy::too_many_arguments)]
     async fn transcribe(
         &self,
         wav: &Path,
@@ -1282,6 +1384,7 @@ impl GuardedAsr {
         notify: &(dyn Fn(String) + Send + Sync),
         on_progress: &(dyn Fn(TierKind, fly_asr::TranscribeProgress) + Send + Sync),
         cancel: fly_asr::CancelFn<'_>,
+        recording: fly_asr::CancelFn<'_>,
     ) -> Result<RawTranscript, String> {
         let mut fell_over_this_call = false;
         loop {
@@ -1296,9 +1399,18 @@ impl GuardedAsr {
                     on_progress(kind, p);
                 }
             };
+            let paused = std::sync::atomic::AtomicBool::new(false);
+            let stop = || {
+                if cancel() {
+                    return true;
+                }
+                let pause = tier.engine.is_local() && recording();
+                paused.fetch_or(pause, std::sync::atomic::Ordering::SeqCst);
+                pause
+            };
             let err = match tier
                 .engine
-                .transcribe_with_progress(wav, opts, &after_first_batch, cancel)
+                .transcribe_with_progress(wav, opts, &after_first_batch, &stop)
                 .await
             {
                 Ok(raw) => return Ok(raw),
@@ -1307,8 +1419,10 @@ impl GuardedAsr {
             let msg = err.to_string();
             // An abort the user asked for is not a tier failure — falling
             // over would restart the work the cancel was meant to stop.
+            // Nor is making way for a recording.
             if matches!(err, fly_asr::AsrError::Cancelled) {
-                return Err(msg);
+                let paused = paused.load(std::sync::atomic::Ordering::SeqCst);
+                return Err(if paused { PAUSED_MARKER.into() } else { msg });
             }
             // A path the sidecar could not read says nothing about the GPU:
             // it must not pin this model to CPU for future meetings.
@@ -1335,6 +1449,7 @@ impl GuardedAsr {
                 without_markers(&msg)
             ));
             let next = &self.tiers[idx + 1];
+            *self.active.lock().unwrap() = idx + 1;
             let ui = if tier.engine.id() == "parakeet" && next.engine.id() != "parakeet" {
                 "Parakeet transcription failed — continuing with Whisper"
             } else if tier.engine.is_local() {
@@ -1344,7 +1459,6 @@ impl GuardedAsr {
             };
             tracing::warn!(error = %msg, "{ui}");
             notify(ui.into());
-            *self.active.lock().unwrap() = idx + 1;
             fell_over_this_call = true;
         }
     }
@@ -1780,6 +1894,218 @@ mod tests {
         }
     }
 
+    /// On the real batch loop and its checkpoints: decodes until `left` runs
+    /// out, then fails.
+    struct Batches {
+        id: &'static str,
+        local: bool,
+        left: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+        decoded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        model: PathBuf,
+    }
+    #[async_trait::async_trait]
+    impl TranscriptionEngine for Batches {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn is_local(&self) -> bool {
+            self.local
+        }
+        async fn transcribe(
+            &self,
+            wav: &Path,
+            opts: &TranscribeOptions,
+        ) -> fly_asr::Result<RawTranscript> {
+            self.transcribe_with_progress(wav, opts, &|_| {}, &|| false)
+                .await
+        }
+        async fn transcribe_with_progress(
+            &self,
+            wav: &Path,
+            opts: &TranscribeOptions,
+            on_progress: fly_asr::TranscribeProgressFn<'_>,
+            cancel: fly_asr::CancelFn<'_>,
+        ) -> fly_asr::Result<RawTranscript> {
+            use std::sync::atomic::Ordering::SeqCst;
+            fly_asr::batch::transcribe_batched(
+                self.id,
+                &self.model,
+                wav,
+                opts,
+                true,
+                None,
+                on_progress,
+                cancel,
+                |_, _| async move {
+                    if self.left.fetch_sub(1, SeqCst) <= 0 {
+                        return Err(fly_asr::AsrError::Network("down".into()));
+                    }
+                    self.decoded.fetch_add(1, SeqCst);
+                    FixedLocal.transcribe(wav, opts).await
+                },
+            )
+            .await
+        }
+    }
+
+    /// Back-to-back meetings with a flaky cloud: it fails, the local engine
+    /// takes over, a recording pauses the run. Resumed, the run starts at the
+    /// cloud again, which works for a moment and fails again. The local
+    /// batches must still be there, or no gap between meetings is ever long
+    /// enough to finish.
+    #[tokio::test]
+    async fn local_batches_survive_a_resume_that_starts_at_the_cloud() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, model) = (dir.path().join("t.16k.wav"), dir.path().join("m.bin"));
+        std::fs::write(&model, b"x").unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..4 {
+            samples.extend(std::iter::repeat_n(0.0f32, 16_000 * 15));
+            samples.extend((0..16_000 * 100).map(|i| 0.4 * (i as f32 * 0.3).sin()));
+        }
+        fly_audio::mix::write_wav_mono_16(&wav, &samples, 16_000).unwrap();
+        let cloud_left = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(1));
+        let local_decoded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run = |pause_after: usize| {
+            let tier = |id, local, left, decoded| AsrTier {
+                engine: Box::new(Batches {
+                    id,
+                    local,
+                    left,
+                    decoded,
+                    model: model.clone(),
+                }) as Box<dyn TranscriptionEngine>,
+                label: None,
+                gpu_model_id: None,
+            };
+            let plenty = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(99));
+            let asr = GuardedAsr::chain(vec![
+                tier("groq", false, cloud_left.clone(), Default::default()),
+                tier("whisper.cpp", true, plenty, local_decoded.clone()),
+            ]);
+            let (wav, local_decoded) = (wav.clone(), local_decoded.clone());
+            async move {
+                let recording = || local_decoded.load(SeqCst) >= pause_after;
+                let opts = TranscribeOptions::default();
+                let out = asr
+                    .transcribe(&wav, &opts, &|_| {}, &|_, _| {}, &|| false, &recording)
+                    .await
+                    .map(|_| ());
+                assert!(asr.cloud_gave_up());
+                out
+            }
+        };
+        assert_eq!(run(2).await, Err(PAUSED_MARKER.to_string()));
+        assert_eq!(local_decoded.load(SeqCst), 2);
+        cloud_left.store(1, SeqCst); // one more cloud batch, then down again
+        assert_eq!(run(99).await, Ok(()));
+        assert_eq!(local_decoded.load(SeqCst), 4, "no local batch twice");
+    }
+
+    /// A pause ends the run early, but what it learned about the GPU must
+    /// hold when it resumes, or every gap between meetings starts with the
+    /// same GPU failure. A run that failed altogether says nothing about it.
+    #[tokio::test]
+    async fn a_gpu_failure_is_remembered_across_a_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::init_with(
+            dir.path().to_path_buf(),
+            std::sync::Arc::new(fly_secrets::MemorySecretStore::default()),
+        )
+        .unwrap();
+        let asr = GuardedAsr::with_cpu_fallback(
+            Box::new(RejectingCloud),
+            "whisper.cpp-vulkan",
+            Box::new(FixedLocal),
+            Some("ggml-small-q5_1".into()),
+        );
+        let opts = TranscribeOptions::default();
+        asr.transcribe(
+            Path::new("x"),
+            &opts,
+            &|_| {},
+            &|_, _| {},
+            &|| false,
+            &|| false,
+        )
+        .await
+        .unwrap();
+        let pinned = || cpu_pinned_for_model(&state.storage.lock().unwrap(), "ggml-small-q5_1");
+        pin_failed_gpu(&state, &asr, Some(&"whisper crashed".to_string()));
+        assert!(!pinned());
+        pin_failed_gpu(&state, &asr, Some(&PAUSED_MARKER.to_string()));
+        assert!(pinned());
+    }
+
+    /// Asks whether to stop, like every engine does before each batch, and
+    /// transcribes if not.
+    struct Asking {
+        local: bool,
+    }
+    #[async_trait::async_trait]
+    impl TranscriptionEngine for Asking {
+        fn id(&self) -> &'static str {
+            "asking"
+        }
+        fn is_local(&self) -> bool {
+            self.local
+        }
+        async fn transcribe(
+            &self,
+            wav: &Path,
+            opts: &TranscribeOptions,
+        ) -> fly_asr::Result<RawTranscript> {
+            FixedLocal.transcribe(wav, opts).await
+        }
+        async fn transcribe_with_progress(
+            &self,
+            wav: &Path,
+            opts: &TranscribeOptions,
+            _on_progress: fly_asr::TranscribeProgressFn<'_>,
+            cancel: fly_asr::CancelFn<'_>,
+        ) -> fly_asr::Result<RawTranscript> {
+            if cancel() {
+                return Err(fly_asr::AsrError::Cancelled);
+            }
+            self.transcribe(wav, opts).await
+        }
+    }
+
+    /// While a recording runs, a local engine stops and says why; a cloud one
+    /// carries on. The user's cancel stops both and stays a cancel. Neither
+    /// falls over to the next engine.
+    #[tokio::test]
+    async fn a_recording_pauses_local_engines_only() {
+        let run = |local: bool, cancelled: bool| async move {
+            let asr = GuardedAsr::with_cpu_fallback(
+                Box::new(Asking { local }),
+                "first",
+                Box::new(FixedLocal),
+                None,
+            );
+            let result = asr
+                .transcribe(
+                    Path::new("unused.wav"),
+                    &TranscribeOptions::default(),
+                    &|_| {},
+                    &|_, _| {},
+                    &|| cancelled,
+                    &|| true,
+                )
+                .await
+                .map(|_| ());
+            assert!(!asr.failed_over());
+            result
+        };
+        assert_eq!(run(true, false).await, Err(PAUSED_MARKER.to_string()));
+        assert_eq!(run(false, false).await, Ok(()));
+        for local in [true, false] {
+            let cancelled = Err(fly_asr::CANCELLED_MARKER.to_string());
+            assert_eq!(run(local, true).await, cancelled);
+        }
+    }
+
     /// Local engine returning a fixed one-word transcript.
     struct FixedLocal;
     #[async_trait::async_trait]
@@ -1823,6 +2149,7 @@ mod tests {
                 &TranscribeOptions::default(),
                 &notify,
                 &|_, _| {},
+                &|| false,
                 &|| false,
             )
             .await
@@ -1911,6 +2238,7 @@ mod tests {
                 &|_| {},
                 &|_, _| {},
                 &|| false,
+                &|| false,
             )
             .await
             .unwrap();
@@ -1938,6 +2266,7 @@ mod tests {
                 &TranscribeOptions::default(),
                 &notify,
                 &|_, _| {},
+                &|| false,
                 &|| false,
             )
             .await
@@ -2007,6 +2336,7 @@ mod tests {
                 &notify,
                 &|_, _| {},
                 &|| false,
+                &|| false,
             )
             .await
             .expect("the GPU tier must rescue the meeting");
@@ -2043,6 +2373,7 @@ mod tests {
                 &TranscribeOptions::default(),
                 &notify,
                 &|_, _| {},
+                &|| false,
                 &|| false,
             )
             .await
@@ -2295,6 +2626,7 @@ mod tests {
             &|_| {},
             &|kind, p| events.lock().unwrap().push((kind, p.done_ms)),
             &|| false,
+            &|| false,
         )
         .await
         .expect("the GPU tier must rescue the meeting");
@@ -2342,6 +2674,7 @@ mod tests {
                 &notify,
                 &|_, _| {},
                 &|| true,
+                &|| false,
             )
             .await
             .unwrap_err();
@@ -2372,6 +2705,7 @@ mod tests {
                 &|_| {},
                 &|_, _| {},
                 &|| false,
+                &|| false,
             )
             .await
             .unwrap_err();
@@ -2391,6 +2725,7 @@ mod tests {
                     &TranscribeOptions::default(),
                     &|_| {},
                     &|_, _| {},
+                    &|| false,
                     &|| false,
                 )
                 .await
@@ -2440,6 +2775,7 @@ mod tests {
             &|_| {},
             &|_, _| {},
             &|| false,
+            &|| false,
         )
         .await
         .unwrap();
@@ -2474,6 +2810,7 @@ mod tests {
                 &TranscribeOptions::default(),
                 &|_| {},
                 &|_, _| {},
+                &|| false,
                 &|| false,
             )
             .await

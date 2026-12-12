@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use fly_core::SpeakerTurn;
 
+use crate::checkpoint::DiarizeCheckpoint;
 use crate::vbx::VbxParams;
 use crate::{DiarizationEngine, DiarizeError, DiarizeOptions, Result};
 
@@ -30,6 +31,12 @@ pub struct SherpaDiarizeEngine {
     /// harness A/B comparisons. A user-provided speaker count bypasses
     /// refinement either way: the count is forced, and VBx can only merge.
     pub refine: Option<VbxParams>,
+    /// Keep finished steps next to the input wav (crate::checkpoint), and
+    /// stop between steps with [`DiarizeError::Paused`] while background work
+    /// must step aside (`fly_sidecar::step_aside`). The sidecar itself is
+    /// never stopped for that: it is minutes of work, so it finishes at idle
+    /// priority.
+    pub resume: bool,
 }
 
 #[async_trait::async_trait]
@@ -62,6 +69,74 @@ impl DiarizationEngine for SherpaDiarizeEngine {
         if self.refine.is_some() && opts.num_speakers.is_none() {
             init_opts.cluster_threshold = Some(VBX_INIT_THRESHOLD);
         }
+        let mut done = match self.resume {
+            true => Some(DiarizeCheckpoint::open(
+                wav_path,
+                &self.settings_key(&init_opts),
+            )?),
+            false => None,
+        };
+        if let Some(turns) = done.as_ref().and_then(DiarizeCheckpoint::finished) {
+            return Ok(turns);
+        }
+        let aside = fly_sidecar::step_aside().filter(|_| self.resume);
+        let must_pause = move || aside.as_ref().is_some_and(fly_sidecar::StepAside::is_set);
+
+        let turns = match done.as_ref().and_then(DiarizeCheckpoint::sidecar) {
+            Some(turns) => {
+                tracing::info!("resuming diarization after the sidecar's pass");
+                turns
+            }
+            None if must_pause() => return Err(DiarizeError::Paused),
+            None => {
+                let turns = self.run_sidecar(wav_path, &init_opts).await?;
+                if let Some(done) = &mut done {
+                    done.save_sidecar(&turns);
+                }
+                turns
+            }
+        };
+
+        // VBx refinement: only when the speaker count is unknown (a forced
+        // count already fixes the cluster structure) and refinement is on.
+        let turns = match (&self.refine, opts.num_speakers) {
+            (Some(params), None) if !turns.is_empty() => {
+                self.refine_turns(
+                    wav_path,
+                    turns,
+                    params,
+                    &opts.speaker_key_prefix,
+                    must_pause,
+                )
+                .await?
+            }
+            _ => turns,
+        };
+        if let Some(done) = &mut done {
+            done.save_finished(&turns);
+        }
+        Ok(turns)
+    }
+}
+
+impl SherpaDiarizeEngine {
+    /// Everything but the audio that decides the result.
+    fn settings_key(&self, opts: &DiarizeOptions) -> String {
+        format!(
+            "{}|{}|{}|{:?}|{opts:?}",
+            self.exe.display(),
+            self.segmentation_model.display(),
+            self.embedding_model.display(),
+            self.refine,
+        )
+    }
+
+    /// The sidecar's pass: segmentation, embeddings, agglomerative clustering.
+    async fn run_sidecar(
+        &self,
+        wav_path: &Path,
+        opts: &DiarizeOptions,
+    ) -> Result<Vec<SpeakerTurn>> {
         // The sidecar reads argv through the ANSI code page on Windows: a
         // non-ASCII profile folder must reach it as short/relative ASCII.
         let sp = fly_sidecar::prepare(&[
@@ -71,7 +146,7 @@ impl DiarizationEngine for SherpaDiarizeEngine {
         ])
         .map_err(DiarizeError::Engine)?;
         let mut cmd = tokio::process::Command::new(&self.exe);
-        cmd.args(self.cli_args_with(&init_opts, &sp.args[0], &sp.args[1]));
+        cmd.args(self.cli_args_with(opts, &sp.args[0], &sp.args[1]));
         cmd.arg(&sp.args[2]);
         if let Some(dir) = &sp.current_dir {
             cmd.current_dir(dir);
@@ -83,8 +158,7 @@ impl DiarizationEngine for SherpaDiarizeEngine {
             cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
 
-        let output = cmd
-            .output()
+        let output = fly_sidecar::output(&mut cmd)
             .await
             .map_err(|e| DiarizeError::Engine(format!("failed to launch sherpa-onnx: {e}")))?;
         if !output.status.success() {
@@ -97,16 +171,18 @@ impl DiarizationEngine for SherpaDiarizeEngine {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let turns = parse_diarization_output(&stdout, &opts.speaker_key_prefix);
+        Ok(parse_diarization_output(&stdout, &opts.speaker_key_prefix))
+    }
 
-        // VBx refinement: only when the speaker count is unknown (a forced
-        // count already fixes the cluster structure) and refinement is on.
-        let (Some(params), None) = (&self.refine, opts.num_speakers) else {
-            return Ok(turns);
-        };
-        if turns.is_empty() {
-            return Ok(turns);
-        }
+    /// Merge the sidecar's shattered clusters (crate::refine).
+    async fn refine_turns(
+        &self,
+        wav_path: &Path,
+        turns: Vec<SpeakerTurn>,
+        params: &VbxParams,
+        prefix: &str,
+        must_pause: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Vec<SpeakerTurn>> {
         ensure_ort_dylib(&self.exe)?;
         let samples = crate::refine::read_wav_mono_16k(wav_path)
             .map_err(|e| DiarizeError::BadAudio(format!("{}: {e}", wav_path.display())))?;
@@ -114,33 +190,28 @@ impl DiarizationEngine for SherpaDiarizeEngine {
             self.embedding_model.clone(),
             self.threads.max(1),
             params.clone(),
-            opts.speaker_key_prefix.clone(),
+            prefix.to_string(),
         );
         // CPU-bound minute of work — off the async runtime.
         let refined = tokio::task::spawn_blocking(move || {
-            crate::refine::refine_with_vbx(&samples, &turns, &model, threads, &params).map(
-                |refined| {
-                    refined
-                        .into_iter()
-                        .map(|mut t| {
-                            // refine emits spk_N; honor the caller's prefix
-                            if let Some(idx) = t.speaker_key.strip_prefix("spk_") {
-                                t.speaker_key = format!("{prefix}_{idx}");
-                            }
-                            t
-                        })
-                        .collect::<Vec<_>>()
-                },
-            )
+            crate::refine::refine_with_vbx(&samples, &turns, &model, threads, &params, &must_pause)
         })
         .await
         .map_err(|e| DiarizeError::Engine(format!("vbx refinement task failed: {e}")))?
-        .map_err(DiarizeError::Engine)?;
-        Ok(refined)
+        .map_err(DiarizeError::Engine)?
+        .ok_or(DiarizeError::Paused)?;
+        Ok(refined
+            .into_iter()
+            .map(|mut t| {
+                // refine emits spk_N; honor the caller's prefix
+                if let Some(idx) = t.speaker_key.strip_prefix("spk_") {
+                    t.speaker_key = format!("{prefix}_{idx}");
+                }
+                t
+            })
+            .collect())
     }
-}
 
-impl SherpaDiarizeEngine {
     /// All CLI arguments except the trailing wav path. A user-provided
     /// speaker count wins over the clustering threshold (sherpa ignores the
     /// threshold when num-clusters is set; we don't pass both).
@@ -280,7 +351,65 @@ Started
             embedding_model: "emb.onnx".into(),
             threads: 4,
             refine: None,
+            resume: false,
         }
+    }
+
+    /// An engine whose files exist but whose sidecar can't start, so a test
+    /// sees whether the sidecar was asked for at all.
+    fn resumable(dir: &Path) -> (SherpaDiarizeEngine, PathBuf) {
+        for f in ["seg.onnx", "emb.onnx", "system.16k.wav"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let e = SherpaDiarizeEngine {
+            exe: dir.join("no-such-sidecar.exe"),
+            segmentation_model: dir.join("seg.onnx"),
+            embedding_model: dir.join("emb.onnx"),
+            resume: true,
+            ..engine()
+        };
+        (e, dir.join("system.16k.wav"))
+    }
+
+    fn turn() -> SpeakerTurn {
+        SpeakerTurn {
+            speaker_key: "spk_0".into(),
+            start_ms: 0,
+            end_ms: 900,
+        }
+    }
+
+    #[tokio::test]
+    async fn it_pauses_before_the_sidecar_and_not_outside_a_background_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, wav) = resumable(dir.path());
+        let opts = DiarizeOptions::default();
+        let flag = fly_sidecar::StepAside::default();
+        flag.set(true);
+        let paused = fly_sidecar::with_step_aside(flag, engine.diarize(&wav, &opts)).await;
+        assert!(matches!(paused, Err(DiarizeError::Paused)), "{paused:?}");
+        // not background work (or nothing to step aside for): it starts
+        let started = engine.diarize(&wav, &opts).await;
+        assert!(matches!(started, Err(DiarizeError::Engine(_))));
+    }
+
+    /// The sidecar's pass is minutes of work: one that finished before the
+    /// pause (or the quit) is never repeated.
+    #[tokio::test]
+    async fn a_finished_sidecar_pass_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, wav) = resumable(dir.path());
+        let opts = DiarizeOptions::default();
+        DiarizeCheckpoint::open(&wav, &engine.settings_key(&opts))
+            .unwrap()
+            .save_sidecar(&[turn()]);
+        assert_eq!(engine.diarize(&wav, &opts).await.unwrap(), vec![turn()]);
+        // another speaker count is another question
+        let opts = DiarizeOptions {
+            num_speakers: Some(3),
+            ..opts
+        };
+        assert!(engine.diarize(&wav, &opts).await.is_err());
     }
 
     #[test]

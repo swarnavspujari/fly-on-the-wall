@@ -700,3 +700,32 @@ describe("App: the video job changed the open note's attachments", () => {
     expect(host!.textContent).not.toContain("a stale server copy");
   });
 });
+
+describe("App: an AI pass that made way for a recording", () => {
+  it("leaves the cleaned transcript it had already written on screen", async () => {
+    await boot();
+    await click(rowFor("Acme — renewal review"));
+    await settle(100);
+    await click(
+      Array.from(host!.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Transcript"),
+      ),
+    );
+    expect(host!.textContent).toContain("AI-cleaned");
+    const [meeting] = (await realInvoke("get_meetings_for_note", { noteId: "n1" })) as {
+      id: string;
+    }[];
+    await act(async () => {
+      w().fotwMockEmit!("pipeline:progress", {
+        meeting_id: meeting.id,
+        stage: "polishing",
+        detail: "paused until the recording finishes",
+        done: false,
+        error: null,
+      });
+    });
+    await settle(100);
+    expect(host!.textContent).toContain("paused until the recording finishes");
+    expect(host!.textContent).toContain("AI-cleaned");
+  });
+});

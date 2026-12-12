@@ -1,0 +1,306 @@
+//! Background sidecars that get out of a recording's way.
+//!
+//! Transcription and diarization sidecars run for minutes. When a recording
+//! starts in the middle of one, killing it would throw that work away, and
+//! leaving it alone lets it compete with the capture. So it keeps running at
+//! the lowest priority until the recording ends.
+//!
+//! Who counts as background is decided by the caller, not the engine: the
+//! pipeline runs its work inside [`with_step_aside`], and every engine starts
+//! its sidecar through [`output`]. Outside such a scope (live captions, which
+//! run DURING a recording on purpose) [`output`] is a plain `Command::output`.
+
+use std::future::Future;
+use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How often a running sidecar's priority is matched to the flag.
+const POLL: Duration = Duration::from_millis(500);
+
+tokio::task_local! {
+    static SCOPE: StepAside;
+}
+
+/// Raised while background work should give the machine up.
+#[derive(Debug, Clone, Default)]
+pub struct StepAside(Arc<Flag>);
+
+#[derive(Debug, Default)]
+struct Flag {
+    up: AtomicBool,
+    raised: AtomicUsize,
+}
+
+impl StepAside {
+    pub fn set(&self, on: bool) {
+        if !self.0.up.swap(on, Ordering::SeqCst) && on {
+            self.0.raised.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.up.load(Ordering::SeqCst)
+    }
+
+    /// How often the flag has gone up: unchanged between two looks means the
+    /// work in between had the machine to itself, if it was down at the first.
+    pub fn times_raised(&self) -> usize {
+        self.0.raised.load(Ordering::SeqCst)
+    }
+}
+
+/// Run `work` as background work: sidecars it starts follow `flag`.
+pub async fn with_step_aside<F: Future>(flag: StepAside, work: F) -> F::Output {
+    SCOPE.scope(flag, work).await
+}
+
+/// The flag of the [`with_step_aside`] scope this task is in, if any. Take it
+/// before moving to another thread: the scope doesn't follow `spawn_blocking`.
+pub fn step_aside() -> Option<StepAside> {
+    SCOPE.try_with(Clone::clone).ok()
+}
+
+/// `cmd.output()` for a sidecar. In a [`with_step_aside`] scope the process
+/// drops to idle priority (on Windows also to efficiency mode) while the flag
+/// is up and gets its own priority back afterwards, and it is killed if the
+/// caller stops waiting for it.
+pub async fn output(cmd: &mut tokio::process::Command) -> std::io::Result<Output> {
+    let Some(flag) = step_aside() else {
+        return cmd.output().await;
+    };
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let process = priority::Process::of(&child);
+    let done = child.wait_with_output();
+    tokio::pin!(done);
+    let mut lowered = false;
+    loop {
+        if flag.is_set() != lowered {
+            lowered = !lowered;
+            process.set_lowered(lowered);
+        }
+        tokio::select! {
+            out = &mut done => return out,
+            _ = tokio::time::sleep(POLL) => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+mod priority {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{
+        ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+        BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    };
+
+    /// The child's own handle, as a number so the waiting future stays `Send`.
+    /// Only used while that future still owns the child, so it stays open.
+    pub struct Process(Option<usize>);
+
+    impl Process {
+        pub fn of(child: &tokio::process::Child) -> Self {
+            Self(child.raw_handle().map(|h| h as usize))
+        }
+
+        pub fn set_lowered(&self, lowered: bool) {
+            let Some(handle) = self.0 else { return };
+            let handle = HANDLE(handle as *mut core::ffi::c_void);
+            let class = if lowered {
+                IDLE_PRIORITY_CLASS
+            } else {
+                // what every sidecar is started with
+                BELOW_NORMAL_PRIORITY_CLASS
+            };
+            // Efficiency mode on, or back to the system's own choice.
+            let speed = if lowered {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            };
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: speed,
+                StateMask: speed,
+            };
+            // SAFETY: the handle is open (see the type), and the struct is a
+            // valid PROCESS_POWER_THROTTLING_STATE of the size passed.
+            let result = unsafe {
+                SetPriorityClass(handle, class).and_then(|()| {
+                    SetProcessInformation(
+                        handle,
+                        ProcessPowerThrottling,
+                        (&raw const state).cast(),
+                        size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                    )
+                })
+            };
+            match result {
+                Ok(()) => tracing::info!(lowered, "sidecar priority changed for a recording"),
+                // it may just have exited
+                Err(e) => tracing::debug!(error = %e, "couldn't change a sidecar's priority"),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod priority {
+    /// Lowest "nice" priority.
+    const NICE_LOWEST: libc::c_int = 19;
+
+    pub struct Process(Option<u32>);
+
+    impl Process {
+        pub fn of(child: &tokio::process::Child) -> Self {
+            Self(child.id())
+        }
+
+        /// One way: an unprivileged process can't raise a nice value again.
+        /// A sidecar lowered for a recording finishes at nice 19, which only
+        /// matters while something else wants the CPU.
+        pub fn set_lowered(&self, lowered: bool) {
+            let (Some(pid), true) = (self.0, lowered) else {
+                return;
+            };
+            // SAFETY: plain syscall on our own, not yet reaped, child.
+            let lower =
+                |id: u32| unsafe { libc::setpriority(libc::PRIO_PROCESS, id, NICE_LOWEST) == 0 };
+            let mut ok = lower(pid);
+            // Linux keeps nice values per thread, and the workers are running.
+            for thread in threads(pid) {
+                ok &= lower(thread);
+            }
+            if ok {
+                tracing::info!("sidecar priority lowered for a recording");
+            } else {
+                tracing::debug!("couldn't lower a sidecar's priority");
+            }
+        }
+    }
+
+    fn threads(pid: u32) -> Vec<u32> {
+        if !cfg!(target_os = "linux") {
+            return Vec::new();
+        }
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process that lasts about `secs` and prints "done".
+    fn slow(secs: u32) -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut c = tokio::process::Command::new("cmd");
+            c.raw_arg(format!(
+                "/c ping -n {} 127.0.0.1 >nul & echo done",
+                secs + 1
+            ));
+            c
+        }
+        #[cfg(unix)]
+        {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(format!("sleep {secs}; echo done"));
+            c
+        }
+    }
+
+    #[test]
+    fn every_rise_of_the_flag_is_counted_once() {
+        let flag = StepAside::default();
+        for on in [false, true, true, false, true] {
+            flag.set(on);
+        }
+        assert_eq!((flag.is_set(), flag.times_raised()), (true, 2));
+    }
+
+    #[tokio::test]
+    async fn outside_a_scope_it_is_a_plain_run() {
+        assert!(step_aside().is_none());
+        let out = output(&mut slow(0)).await.unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"));
+    }
+
+    /// The point of stepping aside: the process is not stopped, its output is
+    /// complete, and it ran to the end whatever the flag did meanwhile.
+    #[tokio::test]
+    async fn a_sidecar_survives_the_flag_going_up_and_down() {
+        let flag = StepAside::default();
+        let out = with_step_aside(flag.clone(), async {
+            assert!(step_aside().is_some());
+            let mut cmd = slow(2);
+            tokio::join!(output(&mut cmd), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                flag.set(true);
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                flag.set(false);
+            })
+            .0
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_priority_class_follows_the_flag() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{
+            GetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+        };
+        let mut child = slow(5).kill_on_drop(true).spawn().unwrap();
+        let class = |c: &tokio::process::Child| unsafe {
+            GetPriorityClass(HANDLE(c.raw_handle().unwrap()))
+        };
+        let process = priority::Process::of(&child);
+        process.set_lowered(true);
+        assert_eq!(class(&child), IDLE_PRIORITY_CLASS.0);
+        process.set_lowered(false);
+        assert_eq!(class(&child), BELOW_NORMAL_PRIORITY_CLASS.0);
+        child.kill().await.unwrap();
+    }
+
+    /// Dropping the wait (a cancel, an error elsewhere) must not leave a
+    /// minutes-long sidecar behind.
+    #[tokio::test]
+    async fn giving_up_on_a_sidecar_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let mut cmd;
+        #[cfg(windows)]
+        {
+            cmd = tokio::process::Command::new("cmd");
+            cmd.raw_arg("/c ping -n 3 127.0.0.1 >nul & echo x> finished");
+        }
+        #[cfg(unix)]
+        {
+            cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c").arg("sleep 2; echo x > finished");
+        }
+        cmd.current_dir(dir.path());
+        let run = with_step_aside(StepAside::default(), output(&mut cmd));
+        let gave_up = tokio::time::timeout(Duration::from_millis(300), run).await;
+        assert!(gave_up.is_err());
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(!marker.exists(), "the process ran on after it was dropped");
+    }
+}

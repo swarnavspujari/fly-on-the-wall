@@ -1,5 +1,6 @@
 //! Path arguments for the C++ sidecars (whisper-cli, parakeet-cli,
-//! sherpa-onnx diarization).
+//! sherpa-onnx diarization), and running them as background work that steps
+//! aside for a recording ([`output`]).
 //!
 //! On Windows those programs read `argv` through the ANSI code page, so a
 //! `ñ` or `ú` in the user's profile folder (`C:\Users\Núñez\AppData\…`,
@@ -9,6 +10,10 @@
 //! paths a sidecar needs into arguments it can read.
 //!
 //! Elsewhere (macOS/Linux, UTF-8 argv) it is the identity.
+
+mod background;
+
+pub use background::{output, step_aside, with_step_aside, StepAside};
 
 use std::path::{Component, Path, PathBuf};
 

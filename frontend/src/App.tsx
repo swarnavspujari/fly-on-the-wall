@@ -447,14 +447,18 @@ export default function App() {
         setPipeDetail(p.detail);
         setPipelineError(null);
         // By the polish stage the new raw transcript is already saved — fetch
-        // it now so the user reads it while the AI cleanup runs.
+        // it now so the user reads it while the AI cleanup runs. The cleaned
+        // one too: the stage is also sent for a pass that was paused after its
+        // cleanup (a new transcript has none, the backend drops the old one).
         if (p.stage === "polishing") {
-          api
-            .getTranscript(p.meeting_id)
-            .then((t) => {
+          Promise.all([
+            api.getTranscript(p.meeting_id),
+            api.getCleanedTranscript(p.meeting_id).catch(() => null),
+          ])
+            .then(([raw, cleaned]) => {
               if (openMeetingIdRef.current === p.meeting_id) {
-                setTranscript(t);
-                setCleanedTranscript(null);
+                setTranscript(raw);
+                setCleanedTranscript(cleaned);
               }
             })
             .catch(console.error);

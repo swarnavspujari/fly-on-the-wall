@@ -21,7 +21,7 @@ The crate returns only words with timestamps. Speaker turns come from [fly-diari
 - `crates/fly-asr/src/parakeet.rs`: `ParakeetEngine`. It parses the `-ps` token dump on stderr into timed words, re-decodes "holes" the decoder skipped, and drops seam copies. Spans are capped at 120 s, because a single long call silently drops audio.
 - `crates/fly-asr/src/groq.rs`: `GroqEngine` (upload chunking, overlap stitching, quota pacing, local spillover).
 - `crates/fly-asr/src/retry.rs`: the pure cloud retry and pacing policy (429/4xx/5xx classification, backoff, `QuotaPacer`).
-- `crates/fly-asr/src/checkpoint.rs`: per-batch `*.asrpart.json` checkpoints keyed by the decode plan.
+- `crates/fly-asr/src/checkpoint.rs`: per-batch `*.asrpart.json` checkpoints keyed by the decode plan; a file holds the last few plans, so a run that resumes at another engine of the chain overwrites nothing.
 
 ## Surface area
 ### Public API
@@ -35,7 +35,7 @@ The crate returns only words with timestamps. Speaker turns come from [fly-diari
 | Token hygiene | `is_non_speech_token`, `clean_word_text`, `drop_non_speech_spans` | `lib.rs` |
 | whisper.cpp | `WhisperCppEngine { exe, model, threads, force_cpu, resume }` (`id()` is `"whisper.cpp"`), `parse_whisper_json` | `whisper_cpp.rs` |
 | Parakeet (dormant) | `ParakeetEngine { exe, model, threads, force_cpu, resume }` (`id()` is `"parakeet"`), `parse_parakeet_tokens`, `model_tag_for` | `parakeet.rs` |
-| Groq | `GroqEngine { api_key, model, base_url, resume, local_spillover }`, `GroqEngine::new`, `GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"`, `parse_groq_verbose_json` | `groq.rs` |
+| Groq | `GroqEngine { api_key, model, base_url, resume, local_spillover, finished_only }`, `GroqEngine::new`, `GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"`, `parse_groq_verbose_json` | `groq.rs` |
 | Retry policy | `classify_http_failure`, `parse_retry_hint`, `retry_delay`, `spill_to_local`, `QuotaPacer`, and constants (`FREE_TIER_AUDIO_MS_PER_HOUR`, `QUOTA_SAFETY_MARGIN_MS`, `MAX_RATE_LIMIT_WAIT` = 20 min, `SPILL_TO_LOCAL_THRESHOLD_MS` = 30 s) | `retry.rs` |
 | Checkpoints | `BatchResult { language, words, engine }`, `CheckpointFile::{open, resumed, push}`, `checkpoint_path_for`, `plan_key` | `checkpoint.rs` |
 
@@ -62,7 +62,7 @@ None.
 | `<input wav>` with extension `asrpart.json` (and `.asrpart.json.tmp` while writing) | After each finished batch when `resume: true` (`CheckpointFile::push`) | By the caller after a successful save (`pipeline::run_with`). The app always passes inputs under `<scratch_root>/<meeting_id>/`, so checkpoints never land in the meeting folder. |
 | `%TEMP%/flyonthewall-whisper-<uuid>.wav` and `.json` | One per whisper batch (`run_whisper_cli`) | The wav is removed after the process exits; the json only on the success path. A crash mid-batch leaves both behind (inferred). Nothing sweeps them. |
 | `%TEMP%/flyonthewall-parakeet-<uuid>.wav` | One per Parakeet batch | Removed after the process exits. A crash leaves it behind (inferred). |
-| `%TEMP%/flyonthewall-spill-<uuid>.wav` | Each Groq quota spillover chunk | Removed after the local decode. |
+| `%TEMP%/flyonthewall-spill-<uuid>.wav` | Each Groq quota spillover chunk | Removed after the local decode. No chunk spills while a recording runs: it waits for its quota, and spills once the recording is over. |
 
 ### Network egress
 | Host | When | Gate (consent / keep-local / user action) |
@@ -133,7 +133,7 @@ None stored. `GroqEngine.api_key` comes from the caller: the app reads keychain 
 ## Changing it safely
 - Run `cargo test -p fly-asr`. On a machine with artifacts, also run `cargo test -p fly-app --features harnesses --test pipeline_e2e -- --ignored --nocapture`.
 - **Keep error text stable.** Don't reword the `Display` text of `AsrError::Rejected`, `RateLimited` or `Cancelled`: the app classifies errors by substring (`scheduler.rs`), so rewording silently changes retry behavior.
-- **Some changes discard checkpoints.** Changing VAD, `MAX_BATCH_SPEECH_MS`, `MAX_CHUNK_BYTES` or the model tag changes `plan_key`, which throws away every in-progress checkpoint. That costs a re-decode, not data.
+- **Some changes discard checkpoints.** Changing VAD, `MAX_BATCH_SPEECH_MS`, `MAX_CHUNK_BYTES` or the model tag changes `plan_key`, so no in-progress checkpoint matches any more. That costs a re-decode, not data.
 - **Progress semantics span three places.** `done_ms`/`total_ms` are speech milliseconds, plus `quota_wait_ms`. They feed `pipeline::transcribe_detail` and the frontend parser `frontend/src/importProgress.ts`, so change all three together.
 - **A new local engine** should go through `batch::transcribe_batched`, so it inherits checkpoints, progress and cancel. It also needs an `id()` that differs from the existing engines, because the id keys the checkpoint.
 - **Temp files:** if you add one, clean it up on the error path too. `%TEMP%` is never swept.
