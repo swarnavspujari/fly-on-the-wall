@@ -13,7 +13,7 @@
 
 mod background;
 
-pub use background::{output, step_aside, with_step_aside, StepAside};
+pub use background::{output, output_within, step_aside, with_step_aside, StepAside};
 
 use std::path::{Component, Path, PathBuf};
 

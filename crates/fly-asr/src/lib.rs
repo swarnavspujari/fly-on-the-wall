@@ -13,6 +13,7 @@ pub mod checkpoint;
 pub mod groq;
 pub mod parakeet;
 pub mod retry;
+pub mod vulkan;
 pub mod whisper_cpp;
 
 use std::path::Path;
@@ -229,6 +230,8 @@ pub struct TranscribeProgress {
     /// `done_ms`/`total_ms` still describe completed work, so the UI can say
     /// "42%, waiting for cloud quota" instead of showing a fake spinner.
     pub quota_wait_ms: Option<u64>,
+    /// A batch was decoded just now, rather than read from a checkpoint.
+    pub decoded_now: bool,
 }
 
 /// Sink for [`TranscribeProgress`] events during one transcription run.

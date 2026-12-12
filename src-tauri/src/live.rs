@@ -265,6 +265,7 @@ pub fn live_engine(exe: PathBuf, model: PathBuf) -> fly_asr::whisper_cpp::Whispe
         model,
         threads,
         force_cpu: cfg!(target_os = "macos"),
+        device: None,
         // live windows are throwaway snippets — nothing to checkpoint
         resume: false,
     }
