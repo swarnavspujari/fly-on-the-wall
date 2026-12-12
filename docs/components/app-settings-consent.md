@@ -96,8 +96,8 @@ The app-wide registry. All rows live in the SQLite `settings` table (`crates/fly
 | `asr.language` | app-pipeline | `pipeline::run_with` | none in code (inferred: set by hand) | no |
 | `asr.engine` (`pipeline::ENGINE_SETTING_KEY`) | app-pipeline | `pipeline::run_with`; `FLYONTHEWALL_ASR_ENGINE` wins over it | none in the app; the accuracy harness sets it | no (pinned by a test in `pipeline.rs`) |
 | `asr.xtalk_window_ms` (`pipeline::XTALK_WINDOW_SETTING_KEY`) | app-pipeline | `pipeline::run_with` | none in the app; the accuracy harness sets it | no (pinned by a test in `pipeline.rs`) |
-| `asr.use_gpu` (`gpu::USE_GPU_KEY`) | app-models-gpu | `gpu.rs:40` | `asr_commands.rs:378-381` | no |
-| `asr.gpu_bench` (`gpu::BENCH_KEY`) | app-models-gpu | `gpu.rs:49` | `gpu.rs:58`; cleared `asr_commands.rs:375` | no |
+| `asr.gpu_device`, `asr.use_gpu` (`gpu::DEVICE_KEY`, `USE_GPU_KEY`) | app-models-gpu | `gpu::choice` | `set_asr_settings` (`gpu::set_choice`) | no |
+| `asr.gpu_devices`, `asr.gpu_tests`, `asr.gpu_failures`, `asr.gpu_bench` | app-models-gpu | `gpu.rs` | `gpu.rs`, `gpu/vulkan.rs`; cleared by `retest_gpu` (the last three) | no |
 | `hw.cache` (`hw::CACHE_KEY`) | app-models-gpu | `hw.rs:26` | `hw.rs:36`, `asr_commands.rs:267` | no |
 | `calendar.google.client_id`, `calendar.ms.client_id` | app-calendar | `calendar_commands.rs:38,56,135-137` | `calendar_commands.rs:184,187` | no |
 | `calendar.google.disabled_ids`, `calendar.ms.disabled_ids` | app-calendar | `calendar_commands.rs:66` | `calendar_commands.rs:415` | no |

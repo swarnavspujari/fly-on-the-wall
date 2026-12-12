@@ -2,7 +2,14 @@
 // transcript-settings draft (saved all-or-nothing by set_asr_settings) and
 // the "Where your data goes" tiles. Kept free of React so it is unit-tested.
 
-import type { AsrSettings, AsrSettingsUpdate, LlmSettings, ModelStatus } from "./types";
+import type {
+  AsrSettings,
+  AsrSettingsUpdate,
+  GpuDevice,
+  Hardware,
+  LlmSettings,
+  ModelStatus,
+} from "./types";
 
 export type SectionId =
   "recording" | "transcripts" | "ai" | "calendars" | "files" | "apps" | "connectors" | "general";
@@ -108,7 +115,8 @@ export interface AsrDraft {
   madeOn: MadeOn;
   modelId: string;
   maxQuality: boolean;
-  useGpu: boolean;
+  /** "auto", "cpu" or a GPU's id. */
+  gpuDevice: string;
 }
 
 const QUALITIES: Quality[] = ["light", "balanced", "best"];
@@ -127,7 +135,7 @@ export function asrDraftFrom(s: AsrSettings): AsrDraft {
     madeOn,
     modelId: s.model_id ?? "",
     maxQuality: s.max_quality,
-    useGpu: s.use_gpu,
+    gpuDevice: s.hardware.choice,
   };
 }
 
@@ -148,7 +156,7 @@ export function asrUpdateFrom(
       (draft.madeOn === "groq" && saved.tier === "cloud" && saved.use_groq),
     max_quality: draft.maxQuality,
     auto_transcribe: autoTranscribe,
-    use_gpu: draft.useGpu,
+    gpu_device: draft.gpuDevice,
     groq_key: groqKey ? groqKey : null,
   };
 }
@@ -163,7 +171,7 @@ export function isAsrDirty(draft: AsrDraft, saved: AsrSettings | null, groqKey: 
     (draft.madeOn !== "groq" && draft.quality !== base.quality) ||
     draft.modelId !== base.modelId ||
     draft.maxQuality !== base.maxQuality ||
-    draft.useGpu !== base.useGpu
+    draft.gpuDevice !== base.gpuDevice
   );
 }
 
@@ -182,6 +190,139 @@ export function effectiveModel(
   const tier = draft.madeOn === "groq" ? "cloud" : draft.quality;
   const id = draft.modelId || defaultModelForTier(tier, draft.maxQuality);
   return { id, model: models.find((m) => m.id === id) ?? null };
+}
+
+export interface HardwareRow {
+  helper: string;
+  tone: "default" | "warning";
+  testAgain: boolean;
+  /** Empty = no menu. */
+  options: { value: string; label: string }[];
+  disabled: boolean;
+}
+
+/** Two cards of the same name get " 1" and " 2". */
+export function gpuLabel(d: GpuDevice, devices: GpuDevice[]): string {
+  const same = devices.filter((o) => o.name === d.name);
+  return same.length > 1 ? `${d.name} ${same.indexOf(d) + 1}` : d.name;
+}
+
+/** The "Transcription hardware" row for the choice in the menu (saved or
+ *  not) and the model it would run. `fast` = Quality is already Fast. */
+export function hardwareRow(
+  hw: Hardware,
+  available: boolean,
+  choice: string,
+  modelId: string,
+  fast: boolean,
+): HardwareRow {
+  const row = (helper: string, extra: Partial<Omit<HardwareRow, "helper">> = {}): HardwareRow => ({
+    helper,
+    tone: "default",
+    testAgain: false,
+    options: [],
+    disabled: false,
+    ...extra,
+  });
+  if (!available)
+    return row(
+      "Not available on this Mac. GPU transcription needs Apple Silicon, so this computer uses the CPU.",
+    );
+
+  const auto = { value: "auto", label: "Automatic" };
+  const cpu = { value: "cpu", label: "CPU only" };
+  const cpuHelper = "Slower, but leaves the graphics card free for other apps.";
+  if (!hw.lists_devices) {
+    const options = [auto, cpu];
+    if (choice === "cpu") return row(cpuHelper, { options });
+    if (hw.fault?.model_id === modelId)
+      return row(
+        "GPU transcription failed on this computer, so it stays on the CPU. Test again to retry.",
+        { options, tone: "warning", testAgain: true },
+      );
+    return row("Uses the graphics card if the speech engine on this computer can.", { options });
+  }
+
+  const { devices } = hw;
+  const known = choice === "auto" || choice === "cpu" || devices.some((d) => d.id === choice);
+  const options = [
+    ...(known || hw.detection === "pending"
+      ? []
+      : [{ value: choice, label: `Not found: ${choice}` }]),
+    auto,
+    ...devices.map((d) => ({ value: d.id, label: gpuLabel(d, devices) })),
+    cpu,
+  ];
+  if (hw.detection === "pending") {
+    const menu = known ? options : [...options, { value: choice, label: choice }];
+    return row("Looking for graphics cards…", { options: menu, disabled: true });
+  }
+  if (devices.length === 0 && known)
+    return row("No graphics card found, so transcripts are made on the CPU.");
+
+  const testOf = (id: string) => hw.tests.find((t) => t.device_id === id && t.model_id === modelId);
+  const isPaused = (id: string) =>
+    hw.paused.some((p) => p.device_id === id && p.model_id === modelId);
+  // What Automatic uses: the first card that isn't paused or slower.
+  const pick = devices.find((d) => !isPaused(d.id) && testOf(d.id)?.gpu_wins !== false);
+  const pickName = pick ? gpuLabel(pick, devices) : "the CPU";
+  if (!known)
+    return row(`${choice} isn't available. Using ${pickName} until it's back.`, {
+      tone: "warning",
+      options,
+    });
+  if (choice === "cpu") return row(cpuHelper, { options });
+
+  // A failure belongs to the saved choice: changing it starts afresh.
+  const fault = hw.fault;
+  if (
+    fault &&
+    choice === hw.choice &&
+    fault.model_id === modelId &&
+    (choice === "auto" || choice === fault.device_id)
+  ) {
+    const device = devices.find((d) => d.id === fault.device_id);
+    const name = device ? gpuLabel(device, devices) : fault.device_name;
+    const finisher = fault.finished_on === "gpu" ? "the other graphics card" : "the CPU";
+    if (fault.kind === "oom")
+      return row(
+        `The last transcript ran out of graphics memory, so ${finisher} finished it. ` +
+          `Close other apps before the next one${fast ? "." : ", or choose Fast quality."}`,
+        { tone: "warning", options },
+      );
+    return row(
+      fault.paused
+        ? `${name} failed more than once, so it's paused for up to a week. Using ${
+            choice === "auto" ? pickName : "the CPU"
+          } meanwhile.`
+        : `${name} couldn't finish the last transcript, so ${finisher} did.`,
+      { tone: "warning", options, testAgain: true },
+    );
+  }
+  if (choice !== "auto") {
+    const chosen = devices.find((d) => d.id === choice)!;
+    return row(`Always uses ${gpuLabel(chosen, devices)}.`, { options });
+  }
+
+  const times = (t: Hardware["tests"][number] | undefined) =>
+    t?.gpu_secs != null && t.cpu_secs != null
+      ? ` Speed test: graphics card ${t.gpu_secs.toFixed(0)} s, CPU ${t.cpu_secs.toFixed(0)} s.`
+      : "";
+  if (!pick) {
+    const tested = devices.map((d) => testOf(d.id)).find((t) => t);
+    return row(
+      tested
+        ? `Using the CPU because it's faster here.${times(tested)}`
+        : "Using the CPU for now, because the graphics card keeps failing.",
+      { options, testAgain: true },
+    );
+  }
+  const test = testOf(pick.id);
+  return test
+    ? row(`Using ${pickName}.${times(test)}`, { options, testAgain: true })
+    : row(`Will use ${pickName}. A short speed test runs before the next transcript.`, {
+        options,
+      });
 }
 
 /** One honest helper line per quality (no WER claims, spec §3.8.5). */

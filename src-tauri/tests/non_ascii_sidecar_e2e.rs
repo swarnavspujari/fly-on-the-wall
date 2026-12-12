@@ -159,6 +159,7 @@ async fn whisper_transcribes_when_model_and_temp_dir_are_non_ascii() {
         model,
         threads: 4,
         force_cpu: true,
+        device: None,
         resume: false,
     };
     let out = engine

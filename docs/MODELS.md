@@ -101,13 +101,27 @@ transcription.
 
 ## GPU transcription (post-meeting only)
 
-The CPU whisper build stays the shipped, validated default everywhere. With
-`asr.use_gpu` on (the default), the first transcription on a machine runs a
-one-time GPU-vs-CPU speed test on ~60 s of real speech cut from that
-recording; the verdict persists per (machine, model) and the GPU is used only
-when it measured faster (`src-tauri/src/gpu.rs`). Any GPU failure — benchmark,
-launch, or mid-run — falls back to CPU visibly and re-pins the machine to CPU
-(toggling the Settings switch off→on re-tests).
+The CPU whisper build stays the fallback everywhere. On Windows, Settings ›
+Transcripts › Transcription hardware chooses what transcribes
+(`src-tauri/src/gpu.rs`):
+
+- **Automatic** (the default) tries dedicated graphics cards, then built-in
+  ones, then the CPU. The first transcription times each card against the CPU
+  on ~60 s of real speech cut from that recording; the result is kept per card
+  and model, and a card is used only when it measured faster.
+- **A card by name** is always used, without the speed test.
+- **CPU only.**
+
+A card that fails hands the rest of the recording to the next in line, and
+finished parts are kept. After two failed runs in a row it is paused for up to
+a week, or until the app, the cards or the choice change ("Test again" does it
+at once). Running out of graphics memory never pauses a card.
+
+Cards are identified by driver name, not by index. whisper-cli takes an index
+(`-dev`), but indices move, and one that doesn't exist makes it use the CPU and
+still exit 0. So the cards are listed again before each transcription, and a
+run counts only if whisper reports having used the chosen card. The app removes
+`GGML_VK_VISIBLE_DEVICES` from whisper's environment for the same reason.
 
 Per-OS strategy: **Windows** downloads the pinned Vulkan build above (upstream
 whisper.cpp publishes no Vulkan Windows binary — only CPU/BLAS/CUDA-only — so
@@ -117,7 +131,7 @@ to Metal already — the managed universal archive above is built with Metal
 embedded, and a brew/PATH build works the same. Metal runs as a guarded
 primary with a forced-CPU (`-ng`) fallback, because on GPUs that Metal can't
 serve (e.g. Intel-era Macs) ggml's Metal init aborts — that failure falls
-back to CPU mid-run and pins the machine to CPU like Windows does. The live
+back to CPU mid-run and pins that model to the CPU until "Test again". The live
 transcript loop always stays on CPU (`-ng` on macOS, the CPU build on
 Windows): it runs during capture, exactly when the GPU is busy with the call.
 

@@ -46,8 +46,9 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `speaker_undo_state` | `meeting_id: String` | `Result<Option<SpeakerUndoState { taken_at, changed_segments }>, String>` | `ui-attendees` (`AttendeeEditor.tsx:113`), via `api.speakerUndoState` |
 | `pipeline_stage` | `meeting_id: String` | `Option<String>` (the in-memory stage, `None` when idle) | `ui-app-shell` (`App.tsx:557`, `:797`, on opening a note), via `api.pipelineStage` |
 | `pipeline_failure` | `meeting_id: String` | `Option<String>` (the error of a job parked as failed) | `ui-app-shell` (`App.tsx:561`, `:798`), via `api.pipelineFailure` |
-| `get_asr_settings` | none | `Result<AsrSettings, String>` (tier, model, Groq, GPU, bench verdict, hardware, models, engine installed or managed) | `ui-settings` (`SettingsModal.tsx:340`, `:347`), via `api.getAsrSettings` |
-| `set_asr_settings` | `update: AsrSettingsUpdate { tier, model_id, use_groq, max_quality, auto_transcribe, use_gpu, groq_key: Option<String> }` | `Result<(), String>` | `ui-settings` (`SettingsModal.tsx:484`, `:501`, `:527-528` GPU re-test), via `api.setAsrSettings` |
+| `get_asr_settings` | none | `Result<AsrSettings, String>` (tier, model, Groq, `hardware` (GPU choice, list, speed tests, failures), computer, models, engine installed or managed) | `ui-settings` (`SettingsModal.tsx:340`, `:347`), via `api.getAsrSettings` |
+| `set_asr_settings` | `update: AsrSettingsUpdate { tier, model_id, use_groq, max_quality, auto_transcribe, gpu_device, groq_key: Option<String> }` | `Result<(), String>` | `ui-settings` (`SettingsModal.tsx:484`, `:501`), via `api.setAsrSettings` |
+| `retest_gpu` | none | `Result<(), String>`; forgets the GPUs' speed tests and failures | `ui-settings` "Test again", via `api.retestGpu` |
 
 ### Events
 | Event | Emits / listens | Payload | Counterpart |
@@ -82,8 +83,9 @@ All are registered in `src-tauri/src/lib.rs` (`cancel_transcription` at `lib.rs:
 | `asr.max_quality` | R/W | No | large-v3 instead of the tier default |
 | `asr.auto_transcribe` | R (`asr_commands.rs:305`)/W | No | the frontend calls `transcribe_meeting` on stop when true |
 | `asr.language` | R only (`pipeline.rs:234`) | No | `auto` or a language code; unset means `en`. **No command writes it** (searched `src-tauri/src` and `frontend/src`), so the app always transcribes as English |
-| `asr.use_gpu` (`gpu::USE_GPU_KEY`) | R/W | No | GPU switch. Turning it off then on clears `asr.gpu_bench` (`asr_commands.rs:372-377`) |
-| `asr.gpu_bench` (`gpu::BENCH_KEY`) | R; W via `gpu::record_runtime_failure` after a GPU tier failure (`pipeline.rs:670-673`) | No | per-model GPU/CPU verdict; `cpu` pins the chain to CPU (`pipeline.rs:1313-1315`) |
+| `asr.gpu_device`, `asr.use_gpu` (`gpu::choice`) | R/W | No | which GPU, Automatic or CPU only; see [app-models-gpu](app-models-gpu.md) |
+| `asr.gpu_failures`, `asr.gpu_tests` | W via `GuardedAsr::record_gpu_outcome` after a run, and the speed test in `gpu::plan` | No | per GPU and model |
+| `asr.gpu_bench` (`gpu::BENCH_KEY`) | R; W via `gpu::record_runtime_failure` on macOS | No | a failed model is pinned to the CPU |
 | `hw.cache` (`hw::CACHE_KEY`) | R/W (`asr_commands.rs:255-271`) | No | cached hardware profile |
 | `asr.engine` (`pipeline::ENGINE_SETTING_KEY`) | R only (`run_with`) | No | Internal engine selector (#86). `parakeet` leads with Parakeet tiers on the fully local path, for English only. No Settings row and no command writes it; the harness and hardware tests set it. The environment variable `FLYONTHEWALL_ASR_ENGINE` wins over it. |
 | `asr.xtalk_window_ms` (`pipeline::XTALK_WINDOW_SETTING_KEY`) | R only | No | Internal override of the cross-talk dedup window, for engine re-tuning (#86). No writer in the app. |

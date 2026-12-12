@@ -743,12 +743,9 @@ async fn run_inner(
         }
     }
 
-    // A GPU that failed mid-run gets pinned back to CPU so the next meeting
-    // doesn't hit the same failure (toggling the setting re-tests).
-    if let Some((model_id, error)) = asr.runtime_failure() {
-        let storage = state.storage.lock().unwrap();
-        gpu::record_runtime_failure(&storage, &model_id, &error);
-    }
+    // A GPU that keeps failing is paused, so later meetings don't hit the
+    // same failure; one that worked starts with a clean slate.
+    asr.record_gpu_outcome(&state.storage.lock().unwrap());
 
     let transcript = Transcript {
         meeting_id: meeting_id.to_string(),
@@ -1145,15 +1142,26 @@ async fn parakeet_tiers(
     tiers
 }
 
+/// What a run says when a GPU tier fails and the next one takes over.
+fn gpu_failover_notice(error: &str, next_is_gpu: bool) -> &'static str {
+    let out_of_memory = fly_asr::vulkan::classify(error) == fly_asr::vulkan::GpuFault::Oom;
+    match (out_of_memory, next_is_gpu) {
+        (true, true) => "Out of graphics memory. Continuing on the other graphics card",
+        (true, false) => "Out of graphics memory. Continuing on the CPU, which takes longer.",
+        (false, true) => "GPU transcription failed — continuing on the other graphics card",
+        (false, false) => "GPU transcription failed — continuing on CPU",
+    }
+}
+
 /// One engine in the pipeline's fallback chain.
 struct AsrTier {
     engine: Box<dyn TranscriptionEngine>,
     /// `Transcript::engine` label while this tier is active — the trait
     /// `id()` can't tell the Vulkan build from the CPU one (same engine).
     label: Option<&'static str>,
-    /// Set when this tier decodes on the GPU: a runtime failure of THIS tier
-    /// (never of a cloud tier above it) pins the machine back to CPU for
-    /// this model.
+    /// Set when this tier decodes on the GPU: what a runtime failure of THIS
+    /// tier (never of a cloud tier above it) is recorded under, see
+    /// `gpu::record_runtime_failure`.
     gpu_model_id: Option<String>,
 }
 
@@ -1167,8 +1175,8 @@ struct AsrTier {
 struct GuardedAsr {
     tiers: Vec<AsrTier>,
     active: std::sync::Mutex<usize>,
-    /// (model_id, error) recorded when a GPU tier failed during this run.
-    gpu_failure: std::sync::Mutex<Option<(String, String)>>,
+    /// (gpu_model_id, error) of each GPU tier that failed during this run.
+    gpu_failures: std::sync::Mutex<Vec<(String, String)>>,
     /// Failed tiers' errors across every `transcribe` call of this run
     /// (marker-neutralised, see `without_markers`) so the system-channel
     /// call still reports the cloud error from the mic-channel call.
@@ -1231,7 +1239,7 @@ impl GuardedAsr {
         Self {
             tiers,
             active: std::sync::Mutex::new(0),
-            gpu_failure: std::sync::Mutex::new(None),
+            gpu_failures: std::sync::Mutex::new(Vec::new()),
             earlier_failures: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1253,9 +1261,22 @@ impl GuardedAsr {
         }
     }
 
-    /// (model_id, error) when a GPU tier failed during this run.
+    /// Remember how this run's GPU tiers did: the failed ones, and the one
+    /// that transcribed it, if any.
+    fn record_gpu_outcome(&self, storage: &fly_storage::Storage) {
+        let used = &self.tiers[*self.active.lock().unwrap()].gpu_model_id;
+        for (key, error) in self.gpu_failures.lock().unwrap().iter() {
+            gpu::record_runtime_failure(storage, key, error, used.is_some());
+        }
+        if let Some(key) = used {
+            gpu::record_success(storage, key);
+        }
+    }
+
+    /// (gpu_model_id, error) of the first GPU tier that failed in this run.
+    #[cfg(test)]
     fn runtime_failure(&self) -> Option<(String, String)> {
-        self.gpu_failure.lock().unwrap().clone()
+        self.gpu_failures.lock().unwrap().first().cloned()
     }
 
     async fn transcribe(
@@ -1297,7 +1318,8 @@ impl GuardedAsr {
             // it must not pin this model to CPU for future meetings.
             if let Some(model_id) = &tier.gpu_model_id {
                 if !msg.contains(fly_sidecar::NON_ASCII_PATH_MARKER) {
-                    *self.gpu_failure.lock().unwrap() = Some((model_id.clone(), msg.clone()));
+                    let mut failures = self.gpu_failures.lock().unwrap();
+                    failures.push((model_id.clone(), msg.clone()));
                 }
             }
             if idx + 1 >= self.tiers.len() {
@@ -1321,7 +1343,7 @@ impl GuardedAsr {
             let ui = if tier.engine.id() == "parakeet" && next.engine.id() != "parakeet" {
                 "Parakeet transcription failed — continuing with Whisper"
             } else if tier.engine.is_local() {
-                "GPU transcription failed — continuing on CPU"
+                gpu_failover_notice(&msg, next.gpu_model_id.is_some())
             } else {
                 "Cloud transcription failed — continuing with local transcription"
             };
@@ -1365,8 +1387,10 @@ const fn current_os() -> LocalOs {
 struct LocalTierSpec {
     exe: PathBuf,
     force_cpu: bool,
+    /// The GPU the Vulkan build must use.
+    device: Option<fly_asr::vulkan::VulkanDevice>,
     label: Option<&'static str>,
-    /// Model to pin back to CPU if this (GPU) tier fails at runtime.
+    /// What to record if this (GPU) tier fails at runtime.
     gpu_pin: Option<String>,
 }
 
@@ -1375,41 +1399,36 @@ struct LocalTierSpec {
 /// never silently forfeits a GPU the benchmark already validated (the bug
 /// behind the 11-hour CPU passes on a Vulkan-capable machine).
 ///
-/// `gpu_exe` is the benchmark-approved Vulkan build (Windows only; `None`
-/// when the switch is off, the verdict said CPU, or the build is missing).
+/// `gpus` are the graphics cards `gpu::plan` chose, best first (Windows only;
+/// empty when the CPU was chosen or is faster, or the build is missing).
 fn local_tier_specs(
     os: LocalOs,
-    gpu_exe: Option<PathBuf>,
+    gpus: Vec<gpu::GpuTier>,
     cpu_exe: &Path,
     model_id: &str,
     use_gpu: bool,
     pinned_cpu: bool,
 ) -> Vec<LocalTierSpec> {
     match os {
-        LocalOs::Windows => match gpu_exe {
-            Some(exe) => vec![
-                LocalTierSpec {
-                    exe,
-                    force_cpu: false,
-                    label: Some("whisper.cpp-vulkan"),
-                    gpu_pin: Some(model_id.to_string()),
-                },
-                LocalTierSpec {
-                    exe: cpu_exe.to_path_buf(),
-                    force_cpu: false,
-                    label: None,
-                    gpu_pin: None,
-                },
-            ],
-            // On a GPU-capable build honor the off switch; the Windows CPU
-            // build has no GPU backend and ignores it.
-            None => vec![LocalTierSpec {
+        LocalOs::Windows => gpus
+            .into_iter()
+            .map(|gpu| LocalTierSpec {
+                exe: gpu.exe,
+                force_cpu: false,
+                device: Some(gpu.device),
+                label: Some("whisper.cpp-vulkan"),
+                gpu_pin: Some(gpu.key),
+            })
+            .chain([LocalTierSpec {
                 exe: cpu_exe.to_path_buf(),
+                // On a GPU-capable build honor the off switch; the Windows
+                // CPU build has no GPU backend and ignores it.
                 force_cpu: !use_gpu,
+                device: None,
                 label: None,
                 gpu_pin: None,
-            }],
-        },
+            }])
+            .collect(),
         // macOS: whisper.cpp defaults to Metal, and on GPUs that Metal can't
         // actually serve (e.g. Intel-era Macs) ggml's Metal init aborts with
         // SIGABRT — that crash must not sink the meeting. Run Metal as a
@@ -1421,12 +1440,14 @@ fn local_tier_specs(
                     LocalTierSpec {
                         exe: cpu_exe.to_path_buf(),
                         force_cpu: false,
+                        device: None,
                         label: Some("whisper.cpp-metal"),
                         gpu_pin: Some(model_id.to_string()),
                     },
                     LocalTierSpec {
                         exe: cpu_exe.to_path_buf(),
                         force_cpu: true,
+                        device: None,
                         label: None,
                         gpu_pin: None,
                     },
@@ -1435,6 +1456,7 @@ fn local_tier_specs(
                 vec![LocalTierSpec {
                     exe: cpu_exe.to_path_buf(),
                     force_cpu: true,
+                    device: None,
                     label: None,
                     gpu_pin: None,
                 }]
@@ -1443,6 +1465,7 @@ fn local_tier_specs(
         LocalOs::Other => vec![LocalTierSpec {
             exe: cpu_exe.to_path_buf(),
             force_cpu: !use_gpu,
+            device: None,
             label: None,
             gpu_pin: None,
         }],
@@ -1476,7 +1499,7 @@ async fn local_tiers(
         cpu_pinned_for_model(&storage, model_id)
     };
     #[cfg(target_os = "windows")]
-    let gpu_exe: Option<PathBuf> = if use_gpu {
+    let gpus: Vec<gpu::GpuTier> = if use_gpu {
         emit_stage(state, on_stage, meeting_id, "benchmarking", None);
         let notify = |detail: String| {
             emit_stage(state, on_stage, meeting_id, "benchmarking", Some(detail));
@@ -1496,12 +1519,12 @@ async fn local_tiers(
         )
         .await
     } else {
-        None
+        Vec::new()
     };
     #[cfg(not(target_os = "windows"))]
-    let gpu_exe: Option<PathBuf> = {
+    let gpus: Vec<gpu::GpuTier> = {
         let _ = (on_stage, on_model, meeting_id, opts, sample_src);
-        None
+        Vec::new()
     };
 
     // Intel Macs never get the Metal tier: the PR #37 smoke test showed
@@ -1512,20 +1535,14 @@ async fn local_tiers(
     // the same runtime-failure pin semantics as the Windows Vulkan tier.
     #[cfg(target_os = "macos")]
     let use_gpu = use_gpu && gpu::is_apple_silicon();
-    let specs = local_tier_specs(
-        current_os(),
-        gpu_exe,
-        &cpu_exe,
-        model_id,
-        use_gpu,
-        pinned_cpu,
-    );
+    let specs = local_tier_specs(current_os(), gpus, &cpu_exe, model_id, use_gpu, pinned_cpu);
     let spillover = specs.first().map(|spec| {
         Box::new(fly_asr::whisper_cpp::WhisperCppEngine {
             exe: spec.exe.clone(),
             model: model_path.clone(),
             threads,
             force_cpu: spec.force_cpu,
+            device: spec.device.clone(),
             resume: false,
         }) as Box<dyn TranscriptionEngine>
     });
@@ -1537,6 +1554,7 @@ async fn local_tiers(
                 model: model_path.clone(),
                 threads,
                 force_cpu: spec.force_cpu,
+                device: spec.device,
                 // completed batches survive crashes, restarts, and failovers —
                 // the CPU tier resumes exactly where a failed GPU tier stopped
                 resume: true,
@@ -2040,54 +2058,115 @@ mod tests {
         assert!(notes[1].contains("GPU transcription failed"));
     }
 
-    /// The Windows plan: a benchmark-approved Vulkan build leads the chain
-    /// (with its model pinned for runtime failures); without one the single
-    /// CPU tier honors the GPU switch.
+    /// The Windows plan: the chosen GPUs lead the chain in order, each held to
+    /// its own device; without one the single CPU tier honors the GPU switch.
     #[test]
-    fn windows_tier_specs_put_the_vulkan_build_first() {
+    fn windows_tier_specs_put_the_chosen_gpus_first() {
+        let gpu = |index, name: &str| gpu::GpuTier {
+            exe: PathBuf::from("vulkan/whisper-cli.exe"),
+            device: fly_asr::vulkan::VulkanDevice {
+                index,
+                name: name.into(),
+            },
+            key: gpu::key(name, "large-v3"),
+        };
+        let cpu = Path::new("cpu/whisper-cli.exe");
         let specs = local_tier_specs(
             LocalOs::Windows,
-            Some(PathBuf::from("vulkan/whisper-cli.exe")),
-            Path::new("cpu/whisper-cli.exe"),
+            vec![gpu(1, "Dedicated"), gpu(0, "Built-in")],
+            cpu,
             "large-v3",
             true,
             false,
         );
+        let cpu_spec = |force_cpu| LocalTierSpec {
+            exe: cpu.to_path_buf(),
+            force_cpu,
+            device: None,
+            label: None,
+            gpu_pin: None,
+        };
+        let gpu_spec = |gpu: gpu::GpuTier| LocalTierSpec {
+            exe: gpu.exe,
+            force_cpu: false,
+            device: Some(gpu.device),
+            label: Some("whisper.cpp-vulkan"),
+            gpu_pin: Some(gpu.key),
+        };
         assert_eq!(
             specs,
             vec![
-                LocalTierSpec {
-                    exe: PathBuf::from("vulkan/whisper-cli.exe"),
-                    force_cpu: false,
-                    label: Some("whisper.cpp-vulkan"),
-                    gpu_pin: Some("large-v3".into()),
-                },
-                LocalTierSpec {
-                    exe: PathBuf::from("cpu/whisper-cli.exe"),
-                    force_cpu: false,
-                    label: None,
-                    gpu_pin: None,
-                },
+                gpu_spec(gpu(1, "Dedicated")),
+                gpu_spec(gpu(0, "Built-in")),
+                cpu_spec(false)
             ]
         );
 
-        let specs = local_tier_specs(
-            LocalOs::Windows,
-            None,
-            Path::new("cpu/whisper-cli.exe"),
-            "large-v3",
-            false,
-            false,
-        );
+        let specs = local_tier_specs(LocalOs::Windows, Vec::new(), cpu, "large-v3", false, false);
+        assert_eq!(specs, vec![cpu_spec(true)]);
+    }
+
+    /// Dedicated GPU out of memory, built-in GPU crashes, CPU finishes: both
+    /// are recorded, under their own names, and nothing is lost.
+    #[tokio::test]
+    async fn every_gpu_in_the_chain_gets_its_turn_before_the_cpu() {
+        struct OutOfMemory;
+        #[async_trait::async_trait]
+        impl TranscriptionEngine for OutOfMemory {
+            fn id(&self) -> &'static str {
+                "whisper.cpp"
+            }
+            fn is_local(&self) -> bool {
+                true
+            }
+            async fn transcribe(
+                &self,
+                _: &Path,
+                _: &TranscribeOptions,
+            ) -> fly_asr::Result<RawTranscript> {
+                Err(fly_asr::AsrError::Engine("ErrorOutOfDeviceMemory".into()))
+            }
+        }
+        let vulkan = Some("whisper.cpp-vulkan");
+        let run = async |second: Box<dyn TranscriptionEngine>| {
+            let asr = GuardedAsr::chain(vec![
+                tier(Box::new(OutOfMemory), vulkan, Some("Dedicated|m")),
+                tier(second, vulkan, Some("Built-in|m")),
+                tier(Box::new(FixedLocal), None, None),
+            ]);
+            let notes = std::sync::Mutex::new(Vec::new());
+            asr.transcribe(
+                Path::new("unused.wav"),
+                &TranscribeOptions::default(),
+                &|d| notes.lock().unwrap().push(d),
+                &|_, _| {},
+                &|| false,
+            )
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let storage = fly_storage::Storage::open(dir.path()).unwrap();
+            asr.record_gpu_outcome(&storage);
+            let failed: std::collections::BTreeMap<String, gpu::Failure> =
+                serde_json::from_str(&storage.get_setting(gpu::FAILURES_KEY).unwrap().unwrap())
+                    .unwrap();
+            (asr.engine_id(), failed, notes.into_inner().unwrap())
+        };
+
+        let (engine, failed, notes) = run(Box::new(FixedLocal)).await;
+        assert_eq!(engine, "whisper.cpp-vulkan");
+        assert_eq!(failed.len(), 1);
+        assert!(failed["Dedicated|m"].finished_on_gpu);
         assert_eq!(
-            specs,
-            vec![LocalTierSpec {
-                exe: PathBuf::from("cpu/whisper-cli.exe"),
-                force_cpu: true,
-                label: None,
-                gpu_pin: None,
-            }]
+            notes,
+            ["Out of graphics memory. Continuing on the other graphics card"]
         );
+
+        let (engine, failed, notes) = run(Box::new(FailingLocalGpu)).await;
+        assert_eq!(engine, "whisper.cpp");
+        assert_eq!(failed.len(), 2);
+        assert!(!failed["Built-in|m"].finished_on_gpu);
+        assert_eq!(notes[1], "GPU transcription failed — continuing on CPU");
     }
 
     /// The macOS plan mirrors the old inline logic: Metal guarded by a
@@ -2095,7 +2174,7 @@ mod tests {
     #[test]
     fn macos_tier_specs_guard_metal_and_honor_the_pin() {
         let cpu = Path::new("whisper-cli");
-        let metal = local_tier_specs(LocalOs::MacOs, None, cpu, "small-q5", true, false);
+        let metal = local_tier_specs(LocalOs::MacOs, Vec::new(), cpu, "small-q5", true, false);
         assert_eq!(metal.len(), 2);
         assert_eq!(metal[0].label, Some("whisper.cpp-metal"));
         assert!(!metal[0].force_cpu);
@@ -2103,8 +2182,8 @@ mod tests {
         assert!(metal[1].force_cpu);
 
         for pinned_or_off in [
-            local_tier_specs(LocalOs::MacOs, None, cpu, "small-q5", true, true),
-            local_tier_specs(LocalOs::MacOs, None, cpu, "small-q5", false, false),
+            local_tier_specs(LocalOs::MacOs, Vec::new(), cpu, "small-q5", true, true),
+            local_tier_specs(LocalOs::MacOs, Vec::new(), cpu, "small-q5", false, false),
         ] {
             assert_eq!(pinned_or_off.len(), 1);
             assert!(pinned_or_off[0].force_cpu);
@@ -2121,7 +2200,7 @@ mod tests {
         let storage = fly_storage::Storage::open(dir.path()).unwrap();
 
         assert!(!cpu_pinned_for_model(&storage, "small-q5"));
-        gpu::record_runtime_failure(&storage, "small-q5", "ggml_metal_init: error");
+        gpu::record_runtime_failure(&storage, "small-q5", "ggml_metal_init: error", false);
         assert!(cpu_pinned_for_model(&storage, "small-q5"));
         // A different model invalidates the pin (same rule as gpu::plan).
         assert!(!cpu_pinned_for_model(&storage, "large-v3"));
@@ -2129,7 +2208,7 @@ mod tests {
         // ...and the pin collapses the macOS chain to forced CPU.
         let specs = local_tier_specs(
             LocalOs::MacOs,
-            None,
+            Vec::new(),
             Path::new("whisper-cli"),
             "small-q5",
             true,

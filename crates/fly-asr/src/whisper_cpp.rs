@@ -29,6 +29,10 @@ pub struct WhisperCppEngine {
     /// on the pinned Windows build) decodes on CPU. False leaves the build's
     /// default untouched — identical invocation to before this flag existed.
     pub force_cpu: bool,
+    /// The GPU to decode on, for the Vulkan build: a run that ends up anywhere
+    /// else fails instead of passing as a GPU run. `None` = the build's own
+    /// default.
+    pub device: Option<crate::vulkan::VulkanDevice>,
     /// Persist each completed batch next to the input wav and skip batches a
     /// previous run of the same plan already decoded (crate::checkpoint) —
     /// hours of finished ASR must survive a crash, restart, or failover.
@@ -127,6 +131,9 @@ impl WhisperCppEngine {
         if self.force_cpu {
             cmd.arg("-ng");
         }
+        if let Some(device) = &self.device {
+            crate::vulkan::select(&mut cmd, device);
+        }
         #[cfg(windows)]
         {
             // CREATE_NO_WINDOW (no console flash from the sidecar) |
@@ -142,14 +149,21 @@ impl WhisperCppEngine {
             .map_err(|e| AsrError::Engine(format!("failed to launch whisper-cli: {e}")));
         let _ = std::fs::remove_file(&wav_path);
         let output = output?;
-        log_device_lines(&String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        log_device_lines(&stderr);
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(AsrError::Engine(format!(
-                "whisper-cli exited with {}: {}",
+                "whisper-cli exited with {}: {} {}",
                 output.status,
+                crate::vulkan::telling_lines(&stderr),
                 stderr.chars().take(500).collect::<String>()
             )));
+        }
+        if let Some(device) = &self.device {
+            if let Err(e) = crate::vulkan::check_used(&stderr, device) {
+                let _ = std::fs::remove_file(format!("{}.json", out_base.display()));
+                return Err(AsrError::Engine(e));
+            }
         }
 
         let json_path = PathBuf::from(format!("{}.json", out_base.display()));
@@ -384,6 +398,7 @@ mod tests {
             model,
             threads: 1,
             force_cpu: true,
+            device: None,
             resume: true,
         };
         let raw = engine
@@ -424,6 +439,7 @@ mod tests {
             model,
             threads: 1,
             force_cpu: true,
+            device: None,
             resume: false,
         };
         let err = engine

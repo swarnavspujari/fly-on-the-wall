@@ -13,6 +13,7 @@ pub mod checkpoint;
 pub mod groq;
 pub mod parakeet;
 pub mod retry;
+pub mod vulkan;
 pub mod whisper_cpp;
 
 use std::path::Path;

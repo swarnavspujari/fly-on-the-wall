@@ -418,6 +418,21 @@ describe("Settings overlay", () => {
     expect(byText("button", "Open logs folder")).not.toBeNull();
   });
 
+  it("saves the transcription hardware and tests it again", async () => {
+    await open({ initialFocus: "engine" });
+    const menu = $<HTMLSelectElement>('select[aria-label="Transcription hardware"]')!;
+    const helper = () => $(`#${menu.getAttribute("aria-describedby")}`)!.textContent;
+    expect(menu.value).toBe("auto");
+    expect(helper()).toContain("A short speed test runs before the next transcript.");
+    await choose(menu, "cpu");
+    expect(helper()).toContain("Slower");
+    await click(byText("button", "Save changes")!);
+    expect((await api.getAsrSettings()).hardware.choice).toBe("cpu");
+    await choose(menu, "auto");
+    await click(byText("button", "Save changes")!);
+    expect((await api.getAsrSettings()).hardware.choice).toBe("auto");
+  });
+
   it("deep link 'engine' opens Transcripts › More options at the models list", async () => {
     await open({ initialFocus: "engine" });
     const row = $("#settings-row-engine")!;
