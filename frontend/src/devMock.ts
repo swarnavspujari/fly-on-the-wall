@@ -3694,17 +3694,17 @@ let mockRecPaused = false;
 const MOCK_REC_WARNINGS: Record<string, string[]> = {
   none: [],
   muted: [
-    "System output is muted — the other participants' audio will record as silence. Unmute your speakers.",
+    "System output is muted — the other participants' audio may record as silence. Unmute your speakers.",
   ],
   volume: [
-    "System volume is at 0% — the other participants' audio will record as silence. Raise your system volume.",
+    "System volume is at 0% — the other participants' audio may record as silence. Raise your system volume.",
   ],
   loopback: [
     "System audio capture couldn't start (no default output device) — only your microphone is being recorded, so the other participants won't be in this recording.",
   ],
   worst: [
     "System audio capture couldn't start (no default output device) — only your microphone is being recorded, so the other participants won't be in this recording.",
-    "System volume is at 0% — the other participants' audio will record as silence. Raise your system volume.",
+    "System volume is at 0% — the other participants' audio may record as silence. Raise your system volume.",
   ],
   macos: [
     "System audio is playing but its capture is recording only silence — macOS is blocking system-audio capture for this build, so the other participants may be missing from this recording. Open System Settings → Privacy & Security → Screen & System Audio Recording and allow Fly on the Wall. If it already shows as allowed, the grant belongs to a previously installed build: remove Fly on the Wall from that list with the − button and re-add it (or run `tccutil reset ScreenCapture com.flyonthewall.app` in Terminal), then relaunch.",
