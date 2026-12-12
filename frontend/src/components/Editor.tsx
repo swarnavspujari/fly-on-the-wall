@@ -175,7 +175,8 @@ function AudioPlayer({
 }: {
   src: string | null;
   durationMs: number;
-  onFallback: () => void;
+  /** Play it outside the app; rejects with why it can't. */
+  onFallback: () => Promise<void>;
   /** Set when the mix must be rebuilt first; resolves to the new src. */
   onBuild?: () => Promise<string | null>;
   onKeepAlive?: () => void;
@@ -184,6 +185,10 @@ function AudioPlayer({
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [building, setBuilding] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const fallBack = () => {
+    onFallback().catch((e) => setFailed(`Couldn't play this recording: ${String(e)}`));
+  };
   const playWhenReady = useRef(false);
   const lastKeepAlive = useRef(0);
   const [cur, setCur] = useState(0);
@@ -196,6 +201,7 @@ function AudioPlayer({
   }, [src, durationMs]);
 
   const toggle = () => {
+    setFailed(null);
     const a = audioRef.current;
     if (!src && onBuild) {
       if (building) return;
@@ -203,17 +209,17 @@ function AudioPlayer({
       onBuild()
         .then((s) => {
           if (s) playWhenReady.current = true;
-          else onFallback();
+          else fallBack();
         })
-        .catch(onFallback)
+        .catch(fallBack)
         .finally(() => setBuilding(false));
       return;
     }
     if (!a || !src) {
-      onFallback();
+      fallBack();
       return;
     }
-    if (a.paused) void a.play().catch(onFallback);
+    if (a.paused) void a.play().catch(fallBack);
     else a.pause();
   };
   const seekToFraction = (frac: number) => {
@@ -225,96 +231,103 @@ function AudioPlayer({
   const pct = dur > 0 ? cur / dur : 0;
 
   return (
-    <div
-      className="mb-4 flex items-center gap-3 rounded-xl border border-line px-3.5 py-2.5"
-      style={{ background: "var(--surface-2)" }}
-    >
-      {src && (
-        <audio
-          ref={audioRef}
-          src={src}
-          preload="metadata"
-          onPlay={() => setPlaying(true)}
-          onPause={() => setPlaying(false)}
-          onEnded={() => setPlaying(false)}
-          onTimeUpdate={(e) => {
-            setCur(e.currentTarget.currentTime);
-            const now = Date.now();
-            if (
-              onKeepAlive &&
-              !e.currentTarget.paused &&
-              now - lastKeepAlive.current >= PLAYBACK_KEEP_ALIVE_MS
-            ) {
-              lastKeepAlive.current = now;
-              onKeepAlive();
-            }
-          }}
-          onError={() => {
-            setPlaying(false);
-            onSourceError?.();
-          }}
-          onLoadedMetadata={(e) => {
-            if (Number.isFinite(e.currentTarget.duration)) setDur(e.currentTarget.duration);
-          }}
-          onCanPlay={(e) => {
-            if (!playWhenReady.current) return;
-            playWhenReady.current = false;
-            void e.currentTarget.play().catch(onFallback);
-          }}
-        />
-      )}
-      <Button
-        variant="primary"
-        size="sm"
-        onClick={toggle}
-        disabled={building}
-        title={building ? "Preparing the recording…" : playing ? "Pause" : "Play recording"}
-        aria-label={building ? "Preparing the recording" : playing ? "Pause" : "Play recording"}
-        className="!h-[38px] !w-[38px] !rounded-full !p-0"
-      >
-        {building ? (
-          <Loader2 size={16} strokeWidth={2} className="animate-spin" />
-        ) : playing ? (
-          <Pause size={16} strokeWidth={2} />
-        ) : (
-          <Play size={16} strokeWidth={2} style={{ marginLeft: 2 }} />
-        )}
-      </Button>
-      <span className="w-10 flex-none font-mono text-[12px]" style={{ color: "var(--text-2)" }}>
-        {fmtElapsed(cur * 1000)}
-      </span>
+    <>
       <div
-        className="flex flex-1 cursor-pointer items-center gap-[2px]"
-        style={{ height: 30 }}
-        title="Seek"
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          seekToFraction((e.clientX - r.left) / r.width);
-        }}
+        className="mb-4 flex items-center gap-3 rounded-xl border border-line px-3.5 py-2.5"
+        style={{ background: "var(--surface-2)" }}
       >
-        {Array.from({ length: BAR_COUNT }).map((_, i) => {
-          const h = 5 + (Math.sin(i * 1.7) * 0.5 + 0.5) * 17;
-          const on = i / BAR_COUNT <= pct;
-          return (
-            <span
-              key={i}
-              className="flex-1 rounded-[2px]"
-              style={{
-                height: h,
-                background: on ? "var(--primary)" : "var(--line-strong)",
-                opacity: on ? 1 : 0.45,
-              }}
-            />
-          );
-        })}
+        {src && (
+          <audio
+            ref={audioRef}
+            src={src}
+            preload="metadata"
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)}
+            onTimeUpdate={(e) => {
+              setCur(e.currentTarget.currentTime);
+              const now = Date.now();
+              if (
+                onKeepAlive &&
+                !e.currentTarget.paused &&
+                now - lastKeepAlive.current >= PLAYBACK_KEEP_ALIVE_MS
+              ) {
+                lastKeepAlive.current = now;
+                onKeepAlive();
+              }
+            }}
+            onError={() => {
+              setPlaying(false);
+              onSourceError?.();
+            }}
+            onLoadedMetadata={(e) => {
+              if (Number.isFinite(e.currentTarget.duration)) setDur(e.currentTarget.duration);
+            }}
+            onCanPlay={(e) => {
+              if (!playWhenReady.current) return;
+              playWhenReady.current = false;
+              void e.currentTarget.play().catch(fallBack);
+            }}
+          />
+        )}
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={toggle}
+          disabled={building}
+          title={building ? "Preparing the recording…" : playing ? "Pause" : "Play recording"}
+          aria-label={building ? "Preparing the recording" : playing ? "Pause" : "Play recording"}
+          className="!h-[38px] !w-[38px] !rounded-full !p-0"
+        >
+          {building ? (
+            <Loader2 size={16} strokeWidth={2} className="animate-spin" />
+          ) : playing ? (
+            <Pause size={16} strokeWidth={2} />
+          ) : (
+            <Play size={16} strokeWidth={2} style={{ marginLeft: 2 }} />
+          )}
+        </Button>
+        <span className="w-10 flex-none font-mono text-[12px]" style={{ color: "var(--text-2)" }}>
+          {fmtElapsed(cur * 1000)}
+        </span>
+        <div
+          className="flex flex-1 cursor-pointer items-center gap-[2px]"
+          style={{ height: 30 }}
+          title="Seek"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            seekToFraction((e.clientX - r.left) / r.width);
+          }}
+        >
+          {Array.from({ length: BAR_COUNT }).map((_, i) => {
+            const h = 5 + (Math.sin(i * 1.7) * 0.5 + 0.5) * 17;
+            const on = i / BAR_COUNT <= pct;
+            return (
+              <span
+                key={i}
+                className="flex-1 rounded-[2px]"
+                style={{
+                  height: h,
+                  background: on ? "var(--primary)" : "var(--line-strong)",
+                  opacity: on ? 1 : 0.45,
+                }}
+              />
+            );
+          })}
+        </div>
+        <span
+          className="w-12 flex-none text-right font-mono text-[12px]"
+          style={{ color: "var(--text-3)" }}
+        >
+          {fmtElapsed(dur * 1000)}
+        </span>
       </div>
-      <span
-        className="w-12 flex-none text-right font-mono text-[12px]"
-        style={{ color: "var(--text-3)" }}
-      >
-        {fmtElapsed(dur * 1000)}
-      </span>
-    </div>
+      {failed && (
+        <p role="alert" className="-mt-2 mb-4 text-[12.5px]" style={{ color: "var(--text-2)" }}>
+          {failed}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -1420,8 +1433,7 @@ export default function Editor({
 
   const rec = meeting?.recording ?? null;
   // full-quality playback mix first; older recordings fall back to the
-  // 16 kHz ASR mixdown, then raw channels (also what "open in your player"
-  // and "show in folder" use)
+  // 16 kHz ASR mixdown, then raw channels
   const audioPath =
     rec?.playback_path || rec?.mixed_path || rec?.mic_path || rec?.system_path || null;
   // The backend picks the file to stream (prepare_playback): the stored mix,
@@ -1485,9 +1497,8 @@ export default function Editor({
         }
       : undefined;
   const videos = note.attachments.filter(isVideo);
-  const playAudio = () => {
-    if (audioPath) void api.openAttachment(audioPath);
-  };
+  const playOutside = () =>
+    meetingId ? api.openPlayback(meetingId) : Promise.reject(new Error("no recording"));
   const openAttachmentRel = (relPath: string) => void api.openAttachment(relPath);
   const videoThumbSrc = (att: Attachment) =>
     videoThumbs[att.id] ? toAssetSrc(dataDir, videoThumbs[att.id]) : null;
@@ -1750,7 +1761,7 @@ export default function Editor({
                   <AudioPlayer
                     src={audioSrc}
                     durationMs={rec?.duration_ms ?? 0}
-                    onFallback={playAudio}
+                    onFallback={playOutside}
                     onBuild={buildPlayback}
                     onKeepAlive={keepPlaybackAlive}
                     onSourceError={reloadPlayback}

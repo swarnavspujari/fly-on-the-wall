@@ -152,6 +152,7 @@ impl ParakeetEngine {
             "flyonthewall-parakeet-{}.wav",
             uuid::Uuid::new_v4()
         ));
+        let _wav = crate::TempFile(wav_path.clone());
         fly_audio::mix::write_wav_mono_16(&wav_path, samples, rate)
             .map_err(|e| AsrError::Engine(format!("write chunk wav: {e}")))?;
 

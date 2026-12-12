@@ -151,17 +151,17 @@ export interface RecordingRef {
   /** WAV, or lossless FLAC once the recording is compressed. */
   mic_path: string | null;
   system_path: string | null;
-  /** 16 kHz ASR mixdown. null on a compressed recording (it regenerates). */
+  /** 16 kHz ASR mixdown. null on two-channel recordings (it regenerates). */
   mixed_path: string | null;
-  /** Full-quality playback mix; null on recordings made before it existed
-   *  and on compressed recordings (ask prepare_playback for the file). */
+  /** Full-quality playback mix; null on two-channel recordings, where it is
+   *  built on Play (ask prepare_playback for the file). */
   playback_path?: string | null;
   duration_ms: number;
 }
 
 /** prepare_playback: the file the player streams (absolute path). */
 export interface PlaybackSource {
-  /** null until a compressed recording's mix is rebuilt (needs_build). */
+  /** null until a two-channel recording's mix is built (needs_build). */
   path: string | null;
   /** Call prepare_playback again with build=true (on Play). */
   needs_build: boolean;

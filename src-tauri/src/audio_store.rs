@@ -7,8 +7,8 @@
 //! | File | Role | After compression |
 //! |---|---|---|
 //! | `recording.mic.wav`, `recording.system.wav` | the sources | `.flac`, same rate and bit depth, verified sample for sample |
-//! | `recording.mixed.wav` | 16 kHz ASR mixdown, derived | dropped when it regenerates bit-identically from the sources, else `.flac` (imports: it IS the source) |
-//! | `recording.playback.wav` | native-rate mix, derived | same rule; a mic-only capture's playback is the mic file itself |
+//! | `recording.mixed.wav` | 16 kHz ASR mixdown, derived; capture writes it for mic-only recordings | dropped when it regenerates bit-identically from the sources, else `.flac` (imports: it IS the source) |
+//! | `recording.playback.wav` | native-rate mix, derived; two-channel recordings had one until v2.5 | same rule; a mic-only capture's playback is the mic file itself |
 //!
 //! Every reader accepts WAV or FLAC ([`fly_audio::mix::read_audio_mono`]).
 //! A recording whose sources are FLAC and whose mixdown/playback paths are
@@ -1342,8 +1342,7 @@ pub struct PlaybackSource {
 enum PlaybackPlan {
     /// A stored WAV (or other webview-playable file), streamed as is.
     Stored(PathBuf),
-    /// Rebuild into the scratch cache: a compressed two-channel
-    /// recording's mix (`system: Some`), or a FLAC decoded to WAV so the
+    /// Build into the scratch cache: a two-channel recording's mix (`system: Some`), or a FLAC decoded to WAV so the
     /// webview never has to decode FLAC (WKWebView can; webkit2gtk only
     /// with GStreamer's flac plugin).
     Build {
@@ -1353,8 +1352,9 @@ enum PlaybackPlan {
     Nothing,
 }
 
-/// Pick the file to play: the stored playback mix, then the old fallback
-/// order (mixdown, mic, system). FLAC always goes through the cache.
+/// Pick the file to play: the stored playback mix, else the mixdown of an old
+/// recording, else the mix of both channels, built now, else the one channel
+/// there is. FLAC always goes through the cache.
 fn playback_plan(data_dir: &Path, rec: &RecordingRef) -> PlaybackPlan {
     let abs = |p: &Option<String>| p.as_ref().map(|r| data_dir.join(r)).filter(|p| p.exists());
     let playable = |p: PathBuf| {
@@ -1371,7 +1371,8 @@ fn playback_plan(data_dir: &Path, rec: &RecordingRef) -> PlaybackPlan {
         return playable(p);
     }
     let (mic, sys) = (abs(&rec.mic_path), abs(&rec.system_path));
-    if is_storage_v2(rec) {
+    // (a recording from before playback mixes existed plays its mixdown)
+    if abs(&rec.mixed_path).is_none() {
         if let (Some(mic), Some(sys)) = (mic.clone(), sys.clone()) {
             return PlaybackPlan::Build {
                 mic,
@@ -1433,8 +1434,8 @@ fn evict_playback_cache(data_dir: &Path, keep: &Path) {
     }
 }
 
-/// The file the player should stream for a meeting. A compressed
-/// two-channel recording has no stored playback mix: with `build: false`
+/// The file the player should stream for a meeting. A two-channel recording
+/// has no stored playback mix: with `build: false`
 /// (opening the note) a cached rebuild is returned if there is one, else
 /// `needs_build`; `build: true` (pressing Play) rebuilds it, a few seconds
 /// per half hour of audio. `None` when the meeting has no audio left.
@@ -1542,6 +1543,25 @@ pub async fn prepare_playback(
         path: Some(cache.to_string_lossy().into_owned()),
         needs_build: false,
     }))
+}
+
+/// Open a meeting's recording in the system's own player: what Play falls
+/// back to when the app's player can't play it. The same file the app would
+/// play, so both sides of the conversation, never just the microphone's.
+#[tauri::command]
+pub async fn open_playback(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let path = prepare_playback(app.clone(), state, meeting_id, true)
+        .await?
+        .and_then(|source| source.path)
+        .ok_or("this recording's audio is no longer stored")?;
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,6 +1890,30 @@ mod tests {
                 )
             ),
             PlaybackPlan::Stored(m.join("recording.playback.wav"))
+        );
+        // two channels straight from capture: the mix is built on Play
+        let fresh = rec(
+            "recording.mic.wav",
+            Some("recording.system.wav"),
+            None,
+            None,
+        );
+        assert_eq!(
+            playback_plan(data, &fresh),
+            PlaybackPlan::Build {
+                mic: m.join("recording.mic.wav"),
+                system: Some(m.join("recording.system.wav"))
+            }
+        );
+        // a recording from before playback mixes: its mixdown, as it was
+        wav("recording.mixed.wav");
+        let old = RecordingRef {
+            mixed_path: p("recording.mixed.wav"),
+            ..fresh
+        };
+        assert_eq!(
+            playback_plan(data, &old),
+            PlaybackPlan::Stored(m.join("recording.mixed.wav"))
         );
         // compressed two-channel: rebuilt mix
         assert_eq!(

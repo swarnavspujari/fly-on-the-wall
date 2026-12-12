@@ -107,6 +107,8 @@ A cancel request stays until it's honoured: `run_with` doesn't clear it, so an a
 
 **Recording first.** `pipeline::beside_recording` runs the pipeline, re-diarize and import conversion as background work: every 500 ms it passes "is a capture active" to `fly_sidecar::StepAside`, which drops running sidecars to idle priority and back. The pipeline itself stops with `PAUSED_MARKER` before heavy local steps and, through `GuardedAsr::transcribe`, between the batches of a LOCAL engine; a cloud engine carries on. The diarization sidecar is let finish and its result saved. `scheduler::settle` turns the marker into `Tick::Paused`: the job goes to the front of the queue and the next run resumes from the checkpoints. It isn't a failure (no attempt counted) and isn't a cancel (a cancel that lands at the same moment wins).
 
+**Diarization beside transcription.** `transcribe_and_diarize` runs the two at the same time when the run starts on a GPU or cloud engine, one after the other when it starts on the CPU. If the engine then fails over to the CPU, they share the cores until diarization is done. A failure or a cancel on either side drops the other (and its sidecar). When a recording pauses the transcription, the diarization sidecar is let finish; the UI gets a `waiting` event while the run keeps its busy marker, and if the recording ends first, the transcription resumes at once.
+
 A job's row and its `waiting` marker change under one hold of the storage lock (`pause`, `tell_the_queue`, `mark_if_queued`, `cancel`). A marker with no job behind it would keep the meeting from being purged and "Delete all my data" from running until a restart. Lock order: `storage`, then `pipeline_stage` or `cancel_requests`.
 
 ### Files and directories written
