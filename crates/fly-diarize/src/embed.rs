@@ -9,6 +9,26 @@ use std::path::Path;
 
 use crate::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 
+/// ONNX Runtime's worker threads, at background priority. They live in the
+/// app's own process, which runs at normal priority.
+struct BackgroundThreads;
+
+impl ort::environment::ThreadManager for BackgroundThreads {
+    type Thread = std::thread::JoinHandle<()>;
+
+    fn create(&self, work: impl FnOnce() + Send + 'static) -> ort::Result<Self::Thread> {
+        Ok(std::thread::spawn(move || {
+            fly_sidecar::lower_this_thread();
+            work();
+        }))
+    }
+
+    fn join(thread: Self::Thread) -> ort::Result<()> {
+        let _ = thread.join();
+        Ok(())
+    }
+}
+
 pub struct EmbeddingExtractor {
     session: ort::session::Session,
     input_name: String,
@@ -21,6 +41,8 @@ impl EmbeddingExtractor {
         let session = ort::session::Session::builder()
             .map_err(|e| e.to_string())?
             .with_intra_threads(threads.max(1))
+            .map_err(|e| e.to_string())?
+            .with_thread_manager(BackgroundThreads)
             .map_err(|e| e.to_string())?
             .commit_from_file(model)
             .map_err(|e| e.to_string())?;

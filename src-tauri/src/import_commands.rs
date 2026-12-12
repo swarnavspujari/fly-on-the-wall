@@ -298,7 +298,8 @@ impl Ffmpeg for SidecarFfmpeg<'_> {
             .arg(dst);
         #[cfg(windows)]
         {
-            cmd.creation_flags(0x0800_0000);
+            // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+            cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
         let out = fly_sidecar::output(&mut cmd)
             .await
