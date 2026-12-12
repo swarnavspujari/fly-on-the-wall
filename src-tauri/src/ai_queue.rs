@@ -14,13 +14,20 @@
 //!
 //! A pass can be stopped from outside: the one running is cancelled when its
 //! meeting is transcribed again or deleted, and `halt` stops them all (and
-//! refuses new ones) for "Delete all my data". A halt only holds the passes
-//! it stopped: `resume` puts them back if the wipe didn't happen, and
+//! refuses new ones) for "Delete all my data". A pass whose model runs on this
+//! computer is also put back (`RunningPass::put_back`) when a recording or a
+//! transcription needs the machine; the model's finished answers are kept
+//! ([`PassAnswers`]), so it carries on where it stopped. A halt only holds the
+//! passes it stopped: `resume` puts them back if the wipe didn't happen, and
 //! `discard_held` drops them once it has.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use fly_llm::{
+    ChatRequest, ChatResponse, ChatStream, ConverseRequest, LLMProvider, StopReason, StreamEvent,
+};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -80,6 +87,8 @@ struct Inner {
     pending: VecDeque<AiJob>,
     /// The pass the worker is running right now, and how to stop it.
     running: Option<(AiJob, Arc<Notify>)>,
+    /// The running pass was cancelled: it must not be put back.
+    cancelled: bool,
     /// No pass starts or is accepted while set ("Delete all my data").
     halted: bool,
     /// What `halt` took out of the queue, running pass first: kept until the
@@ -96,6 +105,9 @@ pub struct AiQueue {
     /// The running pass ended: what a transcription waits on when it needs
     /// the same meeting (see [`AiQueue::wait_for_pass_end`]).
     finished: Notify,
+    /// What the model has answered in the pass that is running or was put
+    /// back; cleared when that pass ends.
+    pub answers: PassAnswers,
 }
 
 /// The pass the worker is running; ends it when dropped.
@@ -110,6 +122,34 @@ impl RunningPass<'_> {
     /// and drops the pass's future, which closes its model request.
     pub async fn cancelled(&self) {
         self.cancel.notified().await;
+    }
+
+    /// End the pass without finishing it: it goes back to the front of the
+    /// queue with its start given back (we stopped it, it didn't fail).
+    /// False when it was cancelled meanwhile (or everything is halted, which
+    /// holds it already): then it is over, and the caller tidies up.
+    pub fn put_back(self) -> bool {
+        let mut inner = self.queue.inner.lock().unwrap();
+        if inner.cancelled {
+            return false;
+        }
+        let Some((mut job, _)) = inner.running.take() else {
+            return false;
+        };
+        job.attempts = job.attempts.saturating_sub(1);
+        // queued again while it ran: one entry per meeting, the fuller kind
+        if let Some(at) = inner
+            .pending
+            .iter()
+            .position(|j| j.meeting_id == job.meeting_id)
+        {
+            let newer = inner.pending.remove(at).expect("just found");
+            if newer.kind.rank() > job.kind.rank() {
+                job.kind = newer.kind;
+            }
+        }
+        inner.pending.push_front(job);
+        true
     }
 }
 
@@ -154,6 +194,7 @@ impl AiQueue {
         job.attempts = job.attempts.saturating_add(1);
         let cancel = Arc::new(Notify::new());
         inner.running = Some((job.clone(), cancel.clone()));
+        inner.cancelled = false;
         Some((
             job,
             RunningPass {
@@ -182,14 +223,16 @@ impl AiQueue {
     /// replaced) or deleted. The worker drops the pass at its next await.
     /// Returns whether one was running.
     pub fn cancel_running(&self, meeting_id: &str) -> bool {
-        let inner = self.inner.lock().unwrap();
-        match &inner.running {
+        let mut inner = self.inner.lock().unwrap();
+        let running = match &inner.running {
             Some((job, cancel)) if job.meeting_id == meeting_id => {
                 cancel.notify_one();
                 true
             }
             _ => false,
-        }
+        };
+        inner.cancelled |= running;
+        running
     }
 
     /// Stop everything: nothing waiting, nothing new accepted or started, and
@@ -213,6 +256,7 @@ impl AiQueue {
         if let Some((_, cancel)) = &inner.running {
             cancel.notify_one();
         }
+        inner.cancelled = true;
     }
 
     /// Undo [`AiQueue::halt`] (the wipe was refused or failed): the held
@@ -304,6 +348,102 @@ impl AiQueue {
         while self.is_running(meeting_id) {
             let _ = tokio::time::timeout(poll, self.finished.notified()).await;
         }
+    }
+}
+
+/// The model's finished answers in the current pass, by request. A pass that
+/// is put back and started again asks the same questions in the same order:
+/// the ones already answered cost nothing the second time. In memory only,
+/// like the rest of a pass's progress: a restart runs it from the beginning.
+#[derive(Clone, Default)]
+pub struct PassAnswers(Arc<Mutex<HashMap<String, String>>>);
+
+impl PassAnswers {
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    /// `provider`, answering from here what it has answered before.
+    pub fn remembering(&self, provider: Box<dyn LLMProvider>) -> Box<dyn LLMProvider> {
+        Box::new(Remembering {
+            provider,
+            answers: self.clone(),
+        })
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+
+    fn put(&self, key: String, answer: String) {
+        self.0.lock().unwrap().insert(key, answer);
+    }
+}
+
+struct Remembering {
+    provider: Box<dyn LLMProvider>,
+    answers: PassAnswers,
+}
+
+impl Remembering {
+    /// The request itself, and who is asked: an answer never outlives a
+    /// change of model, prompt or transcript.
+    fn key(&self, request: &impl Serialize) -> Option<String> {
+        let request = serde_json::to_string(request).ok()?;
+        Some(format!(
+            "{}|{}|{request}",
+            self.provider.id(),
+            self.provider.model()
+        ))
+    }
+}
+
+#[allow(clippy::double_must_use)]
+#[async_trait::async_trait]
+impl LLMProvider for Remembering {
+    fn id(&self) -> &'static str {
+        self.provider.id()
+    }
+    fn model(&self) -> &str {
+        self.provider.model()
+    }
+    fn is_local(&self) -> bool {
+        self.provider.is_local()
+    }
+    async fn test_connection(&self) -> fly_llm::Result<()> {
+        self.provider.test_connection().await
+    }
+
+    async fn chat(&self, req: ChatRequest) -> fly_llm::Result<String> {
+        let key = self.key(&req);
+        if let Some(answer) = key.as_deref().and_then(|k| self.answers.get(k)) {
+            return Ok(answer);
+        }
+        let answer = self.provider.chat(req).await?;
+        if let Some(key) = key {
+            self.answers.put(key, answer.clone());
+        }
+        Ok(answer)
+    }
+
+    /// Only a reply that ended on its own is kept: one the caller cut short
+    /// (a runaway model) or that ran out of tokens is asked for again.
+    async fn chat_stream(&self, req: ConverseRequest) -> fly_llm::Result<ChatStream> {
+        let key = self.key(&req);
+        if let Some(answer) = key.as_deref().and_then(|k| self.answers.get(k)) {
+            return Ok(fly_llm::stream::replay(ChatResponse::text_reply(answer)));
+        }
+        let stream = self.provider.chat_stream(req).await?;
+        let (answers, mut key, mut text) = (self.answers.clone(), key, String::new());
+        Ok(Box::pin(stream.inspect(move |event| match event {
+            Ok(StreamEvent::TextDelta { text: more }) => text.push_str(more),
+            Ok(StreamEvent::Done { stop_reason, .. }) if *stop_reason == StopReason::EndTurn => {
+                if let Some(key) = key.take() {
+                    answers.put(key, std::mem::take(&mut text));
+                }
+            }
+            _ => {}
+        })))
     }
 }
 
@@ -544,5 +684,152 @@ mod tests {
         drop(running);
         // nothing running: nothing to give back
         assert_eq!(q.snapshot_for_quit()[0].attempts, 0);
+    }
+
+    #[test]
+    fn a_pass_put_back_goes_first_with_its_start_given_back() {
+        let q = AiQueue::default();
+        q.push(job("a", AiJobKind::AfterTranscription));
+        q.push(job("b", AiJobKind::AfterTranscription));
+        let (_, running) = q.next().unwrap();
+        assert!(running.put_back());
+        assert!(!q.is_busy());
+        let (again, running) = q.next().unwrap();
+        assert_eq!((again.meeting_id.as_str(), again.attempts), ("a", 1));
+        // queued again meanwhile: still one entry, the fuller kind
+        q.push(job("a", AiJobKind::ExtractOnly));
+        assert!(running.put_back());
+        let ids: Vec<_> = q.snapshot().into_iter().map(|j| j.meeting_id).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(q.snapshot()[0].kind, AiJobKind::AfterTranscription);
+    }
+
+    /// Its meeting is being deleted or transcribed again, or everything is
+    /// being erased: a pass interrupted at that moment must not come back.
+    #[test]
+    fn a_cancelled_pass_is_not_put_back() {
+        let q = AiQueue::default();
+        q.push(job("a", AiJobKind::AfterTranscription));
+        let (_, running) = q.next().unwrap();
+        assert!(q.cancel_running("a"));
+        assert!(!running.put_back());
+        assert!(q.snapshot().is_empty());
+
+        q.push(job("b", AiJobKind::AfterTranscription));
+        let (_, running) = q.next().unwrap();
+        q.halt();
+        assert!(!running.put_back());
+        q.resume();
+        let held: Vec<_> = q.snapshot();
+        assert_eq!(held.len(), 1, "a halt holds it, once");
+        assert_eq!(held[0].attempts, 0);
+    }
+
+    /// Counts what reaches the model; streams its answer in two pieces and
+    /// ends it with `stop`.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>, StopReason);
+
+    #[allow(clippy::double_must_use)]
+    #[async_trait::async_trait]
+    impl LLMProvider for Counting {
+        fn id(&self) -> &'static str {
+            "ollama"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        async fn test_connection(&self) -> fly_llm::Result<()> {
+            Ok(())
+        }
+        async fn chat(&self, _: ChatRequest) -> fly_llm::Result<String> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!("answer {n}"))
+        }
+        async fn chat_stream(&self, _: ConverseRequest) -> fly_llm::Result<ChatStream> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let events = vec![
+                StreamEvent::TextDelta {
+                    text: "answer ".into(),
+                },
+                StreamEvent::TextDelta {
+                    text: n.to_string(),
+                },
+                StreamEvent::Done {
+                    stop_reason: self.1,
+                    usage: Default::default(),
+                },
+            ];
+            Ok(Box::pin(futures_util::stream::iter(
+                events.into_iter().map(Ok),
+            )))
+        }
+    }
+
+    async fn streamed(p: &dyn LLMProvider, ask: &str) -> String {
+        let mut stream = p
+            .chat_stream(ConverseRequest::from(chat_request(ask)))
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            if let StreamEvent::TextDelta { text: more } = event.unwrap() {
+                text.push_str(&more);
+            }
+        }
+        text
+    }
+
+    fn chat_request(ask: &str) -> ChatRequest {
+        ChatRequest {
+            messages: vec![fly_llm::ChatMessage::user(ask)],
+            ..Default::default()
+        }
+    }
+
+    /// Resuming a pass: the batches the model finished are answered from
+    /// memory, the rest are asked; a new pass starts with nothing.
+    #[tokio::test]
+    async fn finished_answers_are_not_asked_for_twice() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q = AiQueue::default();
+        let provider = |stop| {
+            q.answers
+                .remembering(Box::new(Counting(asked.clone(), stop)))
+        };
+        let first = provider(StopReason::EndTurn);
+        assert_eq!(first.chat(chat_request("one")).await.unwrap(), "answer 0");
+        assert_eq!(streamed(first.as_ref(), "two").await, "answer 1");
+        // the pass was put back and started again
+        let again = provider(StopReason::EndTurn);
+        assert_eq!(again.chat(chat_request("one")).await.unwrap(), "answer 0");
+        assert_eq!(streamed(again.as_ref(), "two").await, "answer 1");
+        assert_eq!(again.chat(chat_request("three")).await.unwrap(), "answer 2");
+        q.answers.clear();
+        assert_eq!(again.chat(chat_request("one")).await.unwrap(), "answer 3");
+    }
+
+    /// A reply cut short is no answer: the batch is asked again.
+    #[tokio::test]
+    async fn an_unfinished_reply_is_not_kept() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q = AiQueue::default();
+        let cut = q
+            .answers
+            .remembering(Box::new(Counting(asked.clone(), StopReason::MaxTokens)));
+        assert_eq!(streamed(cut.as_ref(), "x").await, "answer 0");
+        assert_eq!(streamed(cut.as_ref(), "x").await, "answer 1");
+        let dropped = q
+            .answers
+            .remembering(Box::new(Counting(asked.clone(), StopReason::EndTurn)));
+        let mut stream = dropped
+            .chat_stream(ConverseRequest::from(chat_request("y")))
+            .await
+            .unwrap();
+        stream.next().await;
+        drop(stream);
+        assert_eq!(streamed(dropped.as_ref(), "y").await, "answer 3");
     }
 }

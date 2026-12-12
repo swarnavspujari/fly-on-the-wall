@@ -281,6 +281,8 @@ async fn speed_tests(
         }
     };
 
+    let recordings = || fly_sidecar::step_aside().map(|f| f.times_raised());
+    let recordings_before = recordings();
     let mut timed: Vec<(&GpuTier, f64)> = Vec::new();
     for tier in untested {
         match time_run(tier.exe.clone(), Some(tier.device.clone())).await {
@@ -315,8 +317,9 @@ async fn speed_tests(
             }
         }
     }
-    // A recording had the machine meanwhile: the times mean nothing.
-    if recording_active(state) {
+    // A recording ran during the test, if only for a while: the runs stepped
+    // aside for it, so their times say nothing. The next transcription tests.
+    if recording_active(state) || recordings() != recordings_before {
         return tests;
     }
     for (tier, gpu_secs) in &timed {

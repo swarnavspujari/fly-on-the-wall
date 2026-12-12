@@ -1770,6 +1770,7 @@ fn diarize_only(wav: &str) {
         // raw sidecar output: the harness applies dust or VBx itself so
         // legacy/refined arms stay separately measurable
         refine: None,
+        resume: false,
     };
     use fly_diarize::DiarizationEngine as _;
     let started = std::time::Instant::now();
