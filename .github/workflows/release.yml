@@ -467,7 +467,7 @@ jobs:
       # manifest: seconds, instead of compiling it with `cargo install`.
       # fallback: none, so a version missing from the manifest fails instead
       # of falling back to an unchecked cargo-binstall download.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-cyclonedx@0.5.9
           fallback: none
