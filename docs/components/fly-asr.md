@@ -131,7 +131,7 @@ None stored. `GroqEngine.api_key` comes from the caller: the app reads keychain 
 - **Format changes go unnoticed in CI.** Changes to the real `whisper-cli` JSON, the Parakeet token dump or Groq's JSON shape are caught only by ignored tests.
 
 ## Changing it safely
-- Run `cargo test -p fly-asr`. On a machine with artifacts, also run `cargo test -p fly-app --test pipeline_e2e -- --ignored --nocapture`.
+- Run `cargo test -p fly-asr`. On a machine with artifacts, also run `cargo test -p fly-app --features harnesses --test pipeline_e2e -- --ignored --nocapture`.
 - **Keep error text stable.** Don't reword the `Display` text of `AsrError::Rejected`, `RateLimited` or `Cancelled`: the app classifies errors by substring (`scheduler.rs`), so rewording silently changes retry behavior.
 - **Some changes discard checkpoints.** Changing VAD, `MAX_BATCH_SPEECH_MS`, `MAX_CHUNK_BYTES` or the model tag changes `plan_key`, which throws away every in-progress checkpoint. That costs a re-decode, not data.
 - **Progress semantics span three places.** `done_ms`/`total_ms` are speech milliseconds, plus `quota_wait_ms`. They feed `pipeline::transcribe_detail` and the frontend parser `frontend/src/importProgress.ts`, so change all three together.

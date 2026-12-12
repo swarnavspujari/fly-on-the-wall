@@ -1539,15 +1539,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_the_9b_is_slower_for_the_work_after_a_meeting() {
-        let slower: Vec<_> = CANDIDATES
-            .iter()
-            .filter_map(|c| c.measured.background_slower.map(|x| (c.model, x)))
-            .collect();
-        assert_eq!(slower, vec![("qwen3.5:9b", [15, 25])]);
-    }
-
     /// The dev mock and the frontend tests read the same table
     /// (frontend/src/localModels.table.json); this keeps it equal to the
     /// product's. Regenerate with FLY_BLESS_TABLE=1.

@@ -192,7 +192,10 @@ jobs:
 
   # The app must lint and pass tests on every OS we ship; clippy runs on all
   # three because the capture backends (WASAPI, CoreAudio tap, PulseAudio
-  # loopback) only compile on their own OS.
+  # loopback) only compile on their own OS. Clippy also covers the harness
+  # and live-test binaries (features ask-live and harnesses) everywhere; only
+  # Linux builds and runs them, so an evals or harness API change can't leave
+  # them broken.
   rust:
     name: Rust (${{ matrix.os }})
     needs: [changes, fmt]
@@ -205,14 +208,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux also builds and runs the harness and manual-test binaries
+          # (src-tauri/Cargo.toml, feature `harnesses`); the other two OSes
+          # only lint them, so their test build skips about fifteen links.
           - os: ubuntu-22.04
             skip: ""
+            test_features: "--features fly-app/ask-live,fly-app/harnesses"
           # One platform-independent fly-evals scorer test takes 1-2 minutes;
           # Linux runs it, the other two OSes skip it.
           - os: windows-latest
             skip: "--skip the_scorer_catches_a_naive_harness"
+            test_features: ""
           - os: macos-latest
             skip: "--skip the_scorer_catches_a_naive_harness"
+            test_features: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -255,23 +264,18 @@ jobs:
 
       - name: clippy
         if: ${{ !cancelled() && steps.stub.outcome == 'success' }}
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --features fly-app/ask-live,fly-app/harnesses -- -D warnings
 
       # Runs even when clippy failed, so a lint error can't hide a test failure.
       - name: Tests
         if: ${{ !cancelled() && steps.stub.outcome == 'success' }}
         env:
           SKIP_ARGS: ${{ matrix.skip }}
+          TEST_FEATURES: ${{ matrix.test_features }}
         run: |
           read -ra skip <<<"$SKIP_ARGS"
-          cargo test --workspace --locked -- "${skip[@]}"
-
-      # The live Ask test (src-tauri/tests/ask_live.rs) sits behind the
-      # ask-live feature, so nothing above builds it: compile it here (one
-      # OS is enough) so an evals or harness API change can't leave it broken.
-      - name: Compile the live Ask test
-        if: ${{ !cancelled() && steps.stub.outcome == 'success' && runner.os == 'Linux' }}
-        run: cargo check -p fly-app --features ask-live --tests --locked
+          read -ra features <<<"$TEST_FEATURES"
+          cargo test --workspace --locked "${features[@]}" -- "${skip[@]}"
 
   # Known-vulnerability gate for both dependency trees, when a manifest or
   # lockfile changes and weekly (new advisories land on unchanged trees).

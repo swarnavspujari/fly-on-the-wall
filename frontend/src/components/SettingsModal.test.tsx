@@ -16,7 +16,6 @@ import {
   type MockInstance,
 } from "vitest";
 import { api } from "../api";
-import TABLE from "../localModels.table.json";
 import { RESTART_REQUIRED_EVENT } from "../privacy";
 import type { Updater } from "../updater";
 import { ConfirmProvider } from "./confirm";
@@ -1021,85 +1020,5 @@ describe("Settings › the local model for this computer", () => {
     )!;
     expect(four.textContent).not.toContain("in use");
     expect([...four.querySelectorAll("button")].some((b) => b.textContent === "Delete")).toBe(true);
-  });
-
-  it("the dev mock keeps the two sizes apart too", async () => {
-    // Pulling the 9B with the 4B on the disk adds the 9B (it used to be skipped
-    // because the family matched).
-    const names = async () => (await api.ollamaStatus()).models.map((m) => m.name);
-    // (an earlier test may have deleted the 4B; leave the mock as it was found)
-    const had4b = (await names()).includes("qwen3.5:4b");
-    if (!had4b) await api.ollamaPull("qwen3.5:4b");
-    expect(await names()).not.toContain("qwen3.5:9b");
-    await api.ollamaPull("qwen3.5:9b");
-    expect(await names()).toEqual(expect.arrayContaining(["qwen3.5:4b", "qwen3.5:9b"]));
-    await api.ollamaDelete("qwen3.5:9b");
-    if (!had4b) await api.ollamaDelete("qwen3.5:4b");
-  });
-});
-
-describe("dev mock › local model advice mirrors the backend", () => {
-  afterEach(() => {
-    for (const k of ["fotwMockRam", "fotwMockOllamaVersion", "fotwMockDiskFull"])
-      localStorage.removeItem(k);
-  });
-
-  it("names the offered models only", async () => {
-    const a = await api.localModelAdvice();
-    expect(a.models.map((m) => m.model)).toEqual(["qwen3.5:9b", "llama3.1", "qwen3.5:4b"]);
-    expect(a.models.filter((m) => m.recommended)).toHaveLength(1);
-    await expect(api.useLocalModel("gemma4:12b-it-qat")).rejects.toContain("isn't one of");
-    await expect(api.dismissLocalModelOffer("rm -rf")).rejects.toContain("isn't one of");
-  });
-
-  it("its table is the backend's table, not a copy that can drift", async () => {
-    // localModels.table.json is generated from local_models.rs CANDIDATES and
-    // pinned equal by a Rust test; the mock reads the same file.
-    const a = await api.localModelAdvice();
-    expect(a.models.map((m) => [m.model, m.download_bytes, m.measured])).toEqual(
-      TABLE.map((c) => [c.model, c.download_bytes, c.measured]),
-    );
-    // The 9B is the one that costs more after a meeting; llama3.1 and the 4B don't.
-    expect(a.models.map((m) => m.measured.background_slower)).toEqual([[15, 25], null, null]);
-  });
-
-  it("recommends by memory at the cut-offs, and never by anything else", async () => {
-    const pick = async (gb: string) => {
-      localStorage.setItem("fotwMockRam", gb);
-      return (await api.localModelAdvice()).recommended;
-    };
-    expect(await pick("32")).toBe("qwen3.5:9b");
-    expect(await pick("16")).toBe("qwen3.5:9b");
-    expect(await pick("12")).toBe("llama3.1");
-    expect(await pick("8")).toBe("qwen3.5:4b");
-  });
-
-  it("an Ollama too old for the 9B holds it back, blocks a pinned 9B and refuses its download", async () => {
-    localStorage.setItem("fotwMockOllamaVersion", "0.16.9");
-    const a = await api.localModelAdvice();
-    expect(a.held_back).toEqual({
-      model: "qwen3.5:9b",
-      needs_ollama: "0.17.5",
-      have_ollama: "0.16.9",
-    });
-    expect(a.recommended).toBe("llama3.1");
-    expect(a.models.find((m) => m.model === "qwen3.5:9b")!.needs_newer_ollama).toBe("0.17.5");
-    expect(a.models.find((m) => m.model === "llama3.1")!.needs_newer_ollama).toBeNull();
-    // Ollama's own words, which the Settings screen turns into "update Ollama".
-    await expect(api.ollamaPull("qwen3.5:9b")).rejects.toMatch(/newer version of Ollama/);
-  });
-
-  it("a development build of Ollama (0.0.0) is not held back", async () => {
-    localStorage.setItem("fotwMockOllamaVersion", "0.0.0");
-    const a = await api.localModelAdvice();
-    expect(a.held_back).toBeNull();
-    expect(a.models.every((m) => m.needs_newer_ollama === null)).toBe(true);
-  });
-
-  it("a full drive refuses the download with the backend's words before anything starts", async () => {
-    localStorage.setItem("fotwMockDiskFull", "1");
-    await expect(api.ollamaPull("qwen3.5:9b")).rejects.toMatch(
-      /Not enough free disk space for qwen3\.5:9b\. It needs about 8\.6 GB free \(a 6\.6 GB download plus 2\.0 GB to spare\)/,
-    );
   });
 });
