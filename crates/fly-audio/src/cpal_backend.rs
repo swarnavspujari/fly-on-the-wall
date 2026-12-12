@@ -24,7 +24,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::gaps::{ChannelKind, Gap, GapTracker, Packet, BACKLOG_SANE_NS};
-use crate::mix::{write_mixdown, write_playback_mix};
+use crate::mix::write_mixdown;
 use crate::sink::{self, ChannelProducer, ChannelSink, ChannelStats, WriterThread};
 use crate::{
     AudioCapture, AudioDevice, AudioError, CaptureConfig, CaptureHealthReport, CaptureOutput,
@@ -578,33 +578,26 @@ fn audio_thread(
         return;
     }
 
-    // 16 kHz mono mixdown for the ASR pipeline (untouched — ASR depends on it)
-    let mixed_path = cfg.out_dir.join(format!("{}.mixed.wav", cfg.base_name));
-    let result = write_mixdown(Some(&mic_path), system_path.as_deref(), &mixed_path).map(|_| {
-        // Full-quality listening copy: only worth a second file when there
-        // are two tracks to combine; a mic-only recording's best listening
-        // copy IS the native-rate mic WAV.
-        let playback_path = match &system_path {
-            Some(sys) => {
-                let out = cfg.out_dir.join(format!("{}.playback.wav", cfg.base_name));
-                match write_playback_mix(Some(&mic_path), Some(sys), &out) {
-                    Ok(_) => Some(out),
-                    Err(e) => {
-                        tracing::warn!("playback mix failed (falling back to ASR mix): {e}");
-                        None
-                    }
-                }
-            }
-            None => Some(mic_path.clone()),
-        };
-        CaptureOutput {
-            mic_path: Some(mic_path),
-            system_path,
-            mixed_path: Some(mixed_path),
-            playback_path,
-            duration_ms,
-            health: report,
+    // Two channels are all there is to keep: each is transcribed on its own,
+    // and the listening mix is made when someone presses Play
+    // (crate::derive). Making both mixes here held Stop up, longer the longer
+    // the meeting. A mic-only recording is transcribed from its 16 kHz
+    // mixdown, and its listening copy IS the mic file.
+    let result = match &system_path {
+        Some(_) => Ok((None, None)),
+        None => {
+            let mixed_path = cfg.out_dir.join(format!("{}.mixed.wav", cfg.base_name));
+            write_mixdown(Some(&mic_path), None, &mixed_path)
+                .map(|_| (Some(mixed_path), Some(mic_path.clone())))
         }
+    }
+    .map(|(mixed_path, playback_path)| CaptureOutput {
+        mic_path: Some(mic_path),
+        system_path,
+        mixed_path,
+        playback_path,
+        duration_ms,
+        health: report,
     });
     let _ = done_tx.send(result);
 }

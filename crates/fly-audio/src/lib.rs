@@ -71,9 +71,10 @@ pub enum CaptureState {
     Stopped,
 }
 
-/// What a finished capture produced. Paths are absolute; `mixed_path` is the
-/// 16 kHz mono mixdown the ASR pipeline consumes; `playback_path` is the
-/// full-quality (native rate) mix meant for human listening.
+/// What a finished capture produced. Paths are absolute. With both channels
+/// that is all: their mixes are derived on demand ([`derive`]). A mic-only
+/// capture also has `mixed_path`, the 16 kHz mono input of the ASR pipeline,
+/// and `playback_path`, the file to listen to (the mic's own).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureOutput {
     pub mic_path: Option<PathBuf>,

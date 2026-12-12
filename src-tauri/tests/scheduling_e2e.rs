@@ -210,35 +210,17 @@ fn transcription_defers_to_recording_then_completes() {
             mic.display()
         );
 
-        // Fix 5: the capture must yield a full-quality playback mix at the
-        // native device rate; the 16 kHz ASR mixdown must stay untouched.
-        let playback = output
-            .playback_path
-            .as_ref()
-            .expect("playback mix missing from capture output");
-        assert!(playback.exists(), "playback wav not on disk");
-        let (pb_samples, pb_rate) = fly_audio::mix::read_wav_mono(playback).unwrap();
-        let (_, mixed_rate) =
-            fly_audio::mix::read_wav_mono(output.mixed_path.as_ref().unwrap()).unwrap();
-        assert_eq!(mixed_rate, 16_000, "ASR mixdown must stay 16 kHz");
         if output.system_path.is_some() {
-            // combined mic+system mix in its own file at the higher native rate
-            assert_ne!(playback, mic, "two-channel capture needs a real mix file");
-            assert!(
-                pb_rate > 16_000,
-                "playback mix must keep native quality, got {pb_rate} Hz"
-            );
+            // both channels are stored; their mixes are derived on demand
+            assert!(output.mixed_path.is_none() && output.playback_path.is_none());
         } else {
-            // mic-only: the native mic WAV is the listening copy, no duplicate
-            assert_eq!(playback, mic);
+            // mic-only: a 16 kHz mixdown for ASR, and the native mic WAV is
+            // the listening copy, no duplicate
+            let mixed = output.mixed_path.as_ref().expect("ASR mixdown missing");
+            let (_, mixed_rate) = fly_audio::mix::read_wav_mono(mixed).unwrap();
+            assert_eq!(mixed_rate, 16_000, "ASR mixdown must stay 16 kHz");
+            assert_eq!(output.playback_path.as_ref(), Some(mic));
         }
-        let peak = pb_samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        eprintln!(
-            "playback mix: {} Hz, {} samples, peak {peak:.4} at {}",
-            pb_rate,
-            pb_samples.len(),
-            playback.display()
-        );
 
         let to_rel = |p: &std::path::PathBuf| -> Option<String> {
             p.strip_prefix(&data_dir)
