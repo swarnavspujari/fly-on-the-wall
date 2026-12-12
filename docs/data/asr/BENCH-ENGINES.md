@@ -80,7 +80,7 @@ FLYONTHEWALL_HARNESS_CORPUS=<corpus.json> \
 FLYONTHEWALL_HARNESS_ENGINES=nemocpp-parakeet \
 FLYONTHEWALL_HARNESS_GPU=1 \                 # NeMo-Speech.cpp / llama.cpp on Vulkan
 FLYONTHEWALL_HARNESS_BENCH_THREADS=4 \       # CPU threads for batch engines
-  cargo test -p fly-app --release --test accuracy_harness -- --ignored --nocapture
+  cargo test -p fly-app --release --features harnesses --test accuracy_harness -- --ignored --nocapture
 ```
 
 sherpa-onnx has no Vulkan provider, so its engines are CPU only (a `-vulkan` variant SKIPs).

@@ -4,7 +4,7 @@
 //!
 //! Heavy + needs artifacts on disk, so it is `#[ignore]` for plain
 //! `cargo test`. Run locally with:
-//!   cargo test -p fly-app --test pipeline_e2e -- --ignored --nocapture
+//!   cargo test -p fly-app --features harnesses --test pipeline_e2e -- --ignored --nocapture
 //!
 //! Artifacts are hardlinked from the real FlyOnTheWall data dir (%APPDATA%/FlyOnTheWall);
 //! the test skips (passes with a notice) when they are not installed.

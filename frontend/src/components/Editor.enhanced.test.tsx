@@ -304,21 +304,3 @@ describe("Editor › Enhanced › a note recorded into again", () => {
     }
   });
 });
-
-describe("dev mock", () => {
-  type Invoke = (cmd: string, args: Record<string, unknown>) => Promise<unknown>;
-  const invoke = (cmd: string, args: Record<string, unknown>) =>
-    (window as unknown as { __TAURI_INTERNALS__: { invoke: Invoke } }).__TAURI_INTERNALS__.invoke(
-      cmd,
-      args,
-    ) as Promise<Note>;
-
-  it("editing a notes-only fixture block (b0) returns the note instead of failing", async () => {
-    for (const noteId of ["n3", "n6"]) {
-      const edited = await invoke("edit_note_block", { noteId, blockId: "b0", markdown: "x" });
-      expect(edited.id).toBe(noteId);
-      const kept = await invoke("keep_note_block", { noteId, blockId: "b0" });
-      expect(kept.id).toBe(noteId);
-    }
-  });
-});

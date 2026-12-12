@@ -15,7 +15,7 @@ real meetings and **never** lives in git.
    ```
    FLYONTHEWALL_HARNESS_CORPUS=path\to\corpus.json \
    FLYONTHEWALL_HARNESS_ENGINES=whisper,parakeet \
-     cargo test -p fly-app --release --test accuracy_harness -- --ignored --nocapture
+     cargo test -p fly-app --release --features harnesses --test accuracy_harness -- --ignored --nocapture
    ```
 
    Add `FLYONTHEWALL_HARNESS_GPU=1` for the Vulkan build (plus

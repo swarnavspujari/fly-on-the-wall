@@ -448,23 +448,23 @@ which the §10 numbers don't include.
 ```
 # 1) reference outputs (needs the Anthropic key in env or the app keychain)
 LLM_BENCH_MODELS="anthropic:claude-sonnet-5" \
-  cargo test -p fly-app --test llm_bench -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test llm_bench -- --ignored --nocapture
 
 # 2) candidates (pull models first: ollama pull qwen3.5:4b …)
 LLM_BENCH_MODELS="ollama:llama3.1,ollama:qwen3.5:4b,ollama:gemma3:4b,ollama:gemma4:e4b" \
-  cargo test -p fly-app --test llm_bench -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test llm_bench -- --ignored --nocapture
 
 # 3) judge phase (sonnet-5 scores everything in target/llm-bench vs the reference)
 LLM_BENCH_PHASE=judge \
-  cargo test -p fly-app --test llm_bench -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test llm_bench -- --ignored --nocapture
 
 # 4) prompt-profile experiments (rerun a candidate with a profile variant)
 LLM_BENCH_MODELS="ollama:<best>" LLM_BENCH_VARIANT=simple LLM_BENCH_TASKS=enhance,extract \
-  cargo test -p fly-app --test llm_bench -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test llm_bench -- --ignored --nocapture
 
 # 5) thinking-model ceiling (forces ThinkingMode::Disabled on all tasks, "-nothink" slug)
 LLM_BENCH_MODELS="ollama:qwen3.5:4b" LLM_BENCH_THINKING=disabled \
-  cargo test -p fly-app --test llm_bench -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test llm_bench -- --ignored --nocapture
 ```
 
 Adding a per-model prompt profile after a decision: follow the checklist in
@@ -515,13 +515,13 @@ FLYONTHEWALL_HARNESS_DIR=path\to\fixture FLYONTHEWALL_HARNESS_MODEL=ggml-small-q
 FLYONTHEWALL_HARNESS_GPU=1 FLYONTHEWALL_HARNESS_REFERENCE=path\to\teams.vtt \
 FLYONTHEWALL_HARNESS_FIXTURE=name FLYONTHEWALL_HARNESS_OUT_JSON=baseline.transcript.json \
 FLYONTHEWALL_HARNESS_RESULTS_JSON=docs\data\diarization\name.json \
-  cargo test -p fly-app --test accuracy_harness -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test accuracy_harness -- --ignored --nocapture
 
 # sweep arm (diarization + realignment only, ~4-7 min per 45-min fixture; see the
 # harness header for all FLYONTHEWALL_HARNESS_* knobs)
 FLYONTHEWALL_HARNESS_DIARIZE_WAV=... FLYONTHEWALL_HARNESS_BASE_JSON=baseline.transcript.json \
 FLYONTHEWALL_HARNESS_CLUSTER_THRESHOLD=0.9 ... \
-  cargo test -p fly-app --test accuracy_harness -- --ignored --nocapture
+  cargo test -p fly-app --features harnesses --test accuracy_harness -- --ignored --nocapture
 ```
 
 ## Baseline before this work (2026-08-03: agglomerative-only, threshold 0.9, dust 15 s / 5 %, word-level alignment)
