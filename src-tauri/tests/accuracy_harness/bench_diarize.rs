@@ -55,6 +55,7 @@ impl CachedDiarizer {
                 embedding_model: paths.emb,
                 threads: fly_app_lib::pipeline::sidecar_threads(),
                 refine: Some(fly_diarize::vbx::VbxParams::default()),
+                resume: false,
             },
             cache_dir,
         })

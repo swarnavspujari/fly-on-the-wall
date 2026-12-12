@@ -227,6 +227,8 @@ mod windows {
             }
         };
 
+        let recordings = || fly_sidecar::step_aside().map(|f| f.times_raised());
+        let recordings_before = recordings();
         let gpu_secs = match time_run(gpu_exe.clone()).await {
             Ok(secs) => secs,
             Err(e) => {
@@ -257,6 +259,13 @@ mod windows {
             }
         };
         sample.cleanup();
+
+        // A recording ran during the test, if only for a while: the runs
+        // stepped aside for it, so their times say nothing. No verdict; the
+        // next transcription tests.
+        if crate::scheduler::recording_active(state) || recordings() != recordings_before {
+            return None;
+        }
 
         let gpu_wins = gpu_secs < cpu_secs;
         let verdict = GpuBench {

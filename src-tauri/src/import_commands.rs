@@ -300,8 +300,7 @@ impl Ffmpeg for SidecarFfmpeg<'_> {
         {
             cmd.creation_flags(0x0800_0000);
         }
-        let out = cmd
-            .output()
+        let out = fly_sidecar::output(&mut cmd)
             .await
             .map_err(|e| FfmpegError::Unavailable(format!("Couldn't run ffmpeg: {e}")))?;
         if !out.status.success() {
@@ -695,12 +694,15 @@ pub async fn import_transcribe(
         data_dir: &state.data_dir,
         exe: None,
     };
-    let intermediates = normalize_files(
-        &mut files,
-        &state.data_dir,
-        &scratch,
-        &mut ffmpeg,
-        &mut emit,
+    let intermediates = crate::pipeline::beside_recording(
+        &state,
+        normalize_files(
+            &mut files,
+            &state.data_dir,
+            &scratch,
+            &mut ffmpeg,
+            &mut emit,
+        ),
     )
     .await?;
 

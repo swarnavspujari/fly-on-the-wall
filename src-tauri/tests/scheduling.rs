@@ -3,6 +3,8 @@
 //! as failed (never silently dropped). The full defer→record→transcribe
 //! guarantee runs in scheduling_e2e.rs (needs artifacts).
 
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use fly_app_lib::recording::ActiveRecording;
@@ -266,4 +268,247 @@ fn queued_and_running_jobs_survive_restart() {
             "job {id} should be surfaced as waiting"
         );
     }
+}
+
+// ---------------------------------------------------- pausing a run
+
+/// A local engine on the real batch loop (VAD, batching, checkpoints) whose
+/// "decoder" counts batches and can do something in the middle of one.
+struct CountingAsr {
+    model: std::path::PathBuf,
+    decoded: Arc<AtomicUsize>,
+    during: Arc<dyn Fn(usize) + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl fly_asr::TranscriptionEngine for CountingAsr {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    async fn transcribe(
+        &self,
+        wav: &Path,
+        opts: &fly_asr::TranscribeOptions,
+    ) -> fly_asr::Result<fly_asr::RawTranscript> {
+        self.transcribe_with_progress(wav, opts, &|_| {}, &|| false)
+            .await
+    }
+    async fn transcribe_with_progress(
+        &self,
+        wav: &Path,
+        opts: &fly_asr::TranscribeOptions,
+        on_progress: fly_asr::TranscribeProgressFn<'_>,
+        cancel: fly_asr::CancelFn<'_>,
+    ) -> fly_asr::Result<fly_asr::RawTranscript> {
+        fly_asr::batch::transcribe_batched(
+            "fake",
+            &self.model,
+            wav,
+            opts,
+            true,
+            None,
+            on_progress,
+            cancel,
+            |chunk, rate| async move {
+                let n = self.decoded.fetch_add(1, Ordering::SeqCst) + 1;
+                (self.during)(n);
+                let word = |i: usize| fly_core::Word {
+                    text: format!("w{}", chunk.len() / rate as usize + i),
+                    start_ms: i as u64 * 1000,
+                    end_ms: i as u64 * 1000 + 400,
+                };
+                Ok(fly_asr::RawTranscript {
+                    language: Some("en".into()),
+                    words: (0..5).map(word).collect(),
+                    segments: vec![],
+                })
+            },
+        )
+        .await
+    }
+}
+
+struct CountingDiarizer(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl fly_diarize::DiarizationEngine for CountingDiarizer {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+    async fn diarize(
+        &self,
+        _wav: &Path,
+        _opts: &fly_diarize::DiarizeOptions,
+    ) -> fly_diarize::Result<Vec<fly_core::SpeakerTurn>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![fly_core::SpeakerTurn {
+            speaker_key: "spk_0".into(),
+            start_ms: 0,
+            end_ms: 400_000,
+        }])
+    }
+}
+
+/// A meeting with a microphone and a system channel of `stretches` loud
+/// stretches of 100 s each, i.e. one ASR batch each.
+fn two_channel_meeting(state: &AppState, mic: usize, system: usize) -> String {
+    let storage = state.storage.lock().unwrap();
+    let note = storage.create_note("t", None).unwrap();
+    let meeting = storage.create_meeting("t", &note.id, &[]).unwrap();
+    let dir = state.data_dir.join("recordings/m");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, stretches) in [("mic", mic), ("system", system)] {
+        let mut samples = Vec::new();
+        for _ in 0..stretches {
+            samples.extend(std::iter::repeat_n(0.0f32, 16_000 * 15));
+            samples.extend((0..16_000 * 100).map(|i| 0.4 * (i as f32 * 0.3).sin()));
+        }
+        samples.extend(std::iter::repeat_n(0.0f32, 16_000 * 5));
+        fly_audio::mix::write_wav_mono_16(
+            &dir.join(format!("recording.{name}.wav")),
+            &samples,
+            16_000,
+        )
+        .unwrap();
+    }
+    storage
+        .end_meeting(
+            &meeting.id,
+            &fly_core::RecordingRef {
+                mic_path: Some("recordings/m/recording.mic.wav".into()),
+                system_path: Some("recordings/m/recording.system.wav".into()),
+                mixed_path: None,
+                playback_path: None,
+                duration_ms: 350_000,
+            },
+        )
+        .unwrap();
+    meeting.id
+}
+
+/// Run the pipeline with the counting engines; `during(n)` runs inside the
+/// n-th decode.
+fn run_counted(
+    state: &Arc<AppState>,
+    meeting_id: &str,
+    decoded: &Arc<AtomicUsize>,
+    diarized: &Arc<AtomicUsize>,
+    during: impl Fn(usize) + Send + Sync + 'static,
+) -> Result<fly_core::Transcript, String> {
+    let model = state.data_dir.join("fake-model.bin");
+    std::fs::write(&model, b"x").unwrap();
+    // a run that stopped leaves its stage; the scheduler clears it
+    state.pipeline_stage.lock().unwrap().remove(meeting_id);
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(fly_app_lib::pipeline::run_with_asr_engine(
+            state,
+            &on_stage(),
+            &on_model(),
+            meeting_id,
+            Box::new(CountingAsr {
+                model,
+                decoded: decoded.clone(),
+                during: Arc::new(during),
+            }),
+            Some(Box::new(CountingDiarizer(diarized.clone()))),
+        ))
+}
+
+fn texts(t: &fly_core::Transcript) -> Vec<(String, u64, u64, String)> {
+    t.segments
+        .iter()
+        .map(|s| (s.speaker_key.clone(), s.start_ms, s.end_ms, s.text.clone()))
+        .collect()
+}
+
+/// The heart of "recording first": a recording that starts in the middle of a
+/// transcription stops it after the batch in hand, and nothing finished is
+/// done again afterwards, also when the app was restarted in between. The
+/// transcript is the one an undisturbed run gives.
+#[test]
+fn a_recording_pauses_a_run_and_it_resumes_where_it_stopped() {
+    let undisturbed = {
+        let (_dir, state) = test_state();
+        let state = Arc::new(state);
+        let id = two_channel_meeting(&state, 1, 3);
+        let (decoded, diarized) = Default::default();
+        let t = run_counted(&state, &id, &decoded, &diarized, |_| {}).unwrap();
+        assert_eq!(decoded.load(Ordering::SeqCst), 4, "one batch per stretch");
+        texts(&t)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(fly_secrets::MemorySecretStore::default());
+    let open = || Arc::new(AppState::init_with(dir.path().to_path_buf(), secrets.clone()).unwrap());
+    let state = open();
+    let id = two_channel_meeting(&state, 1, 3);
+    let (decoded, diarized): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
+
+    // the recording starts during the first system batch (mic done)
+    let recorder = state.clone();
+    let paused = run_counted(&state, &id, &decoded, &diarized, move |n| {
+        if n == 2 {
+            *recorder.recording.lock().unwrap() = Some(fake_recording("live"));
+        }
+    });
+    assert_eq!(
+        paused.unwrap_err(),
+        fly_app_lib::pipeline::PAUSED_MARKER,
+        "stopped for the recording, not failed or cancelled"
+    );
+    assert_eq!(
+        decoded.load(Ordering::SeqCst),
+        2,
+        "the batch in hand was finished, the next not started"
+    );
+    assert!(state
+        .storage
+        .lock()
+        .unwrap()
+        .get_transcript(&id)
+        .unwrap()
+        .is_none());
+
+    // the app quits during the recording and is opened again
+    drop(state);
+    let state = open();
+    // a second recording starts during the very last batch: everything is
+    // transcribed, and diarization (heavy, local) must wait too
+    let recorder = state.clone();
+    let paused = run_counted(&state, &id, &decoded, &diarized, move |n| {
+        if n == 4 {
+            *recorder.recording.lock().unwrap() = Some(fake_recording("live"));
+        }
+    });
+    assert_eq!(paused.unwrap_err(), fly_app_lib::pipeline::PAUSED_MARKER);
+    assert_eq!(decoded.load(Ordering::SeqCst), 4);
+    assert_eq!(diarized.load(Ordering::SeqCst), 0);
+
+    *state.recording.lock().unwrap() = None;
+    let t = run_counted(&state, &id, &decoded, &diarized, |_| {}).unwrap();
+    assert_eq!(decoded.load(Ordering::SeqCst), 4, "nothing decoded twice");
+    assert_eq!(diarized.load(Ordering::SeqCst), 1);
+    assert_eq!(texts(&t), undisturbed);
+    let scratch = fly_storage::scratch::meeting_scratch_dir(&state.data_dir, &id);
+    assert!(!scratch.exists(), "nothing left behind");
+}
+
+/// The user deletes the meeting while a recording is also starting: the
+/// cancel is what ends the run, so it isn't queued to resume.
+#[test]
+fn a_cancel_wins_over_a_pause() {
+    let (_dir, state) = test_state();
+    let state = Arc::new(state);
+    let id = two_channel_meeting(&state, 1, 2);
+    let (decoded, diarized) = Default::default();
+    let (both, meeting) = (state.clone(), id.clone());
+    let stopped = run_counted(&state, &id, &decoded, &diarized, move |_| {
+        *both.recording.lock().unwrap() = Some(fake_recording("live"));
+        both.cancel_requests.lock().unwrap().insert(meeting.clone());
+    });
+    assert_eq!(stopped.unwrap_err(), fly_asr::CANCELLED_MARKER);
 }
