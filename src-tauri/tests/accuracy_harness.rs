@@ -2173,16 +2173,11 @@ fn run_pipeline(rec_dir: &Path, run: &RunOpts) -> Option<RunOutput> {
     .unwrap();
 
     // needs the storage lock itself, so before the block below holds it
-    #[cfg(windows)]
-    let first_gpu = run.gpu_on().then(|| {
-        let gpus = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(fly_app_lib::gpu::refresh_devices(&state))
-            .expect("the Vulkan build lists the graphics cards");
-        gpus.first().expect("a graphics card").id.clone()
-    });
-    #[cfg(not(windows))]
-    let first_gpu: Option<String> = None;
+    let first_gpu = if run.gpu_on() {
+        first_gpu(&state)
+    } else {
+        String::new()
+    };
 
     let (meeting_id, audio_ms) = {
         let storage = state.storage.lock().unwrap();
@@ -2209,9 +2204,8 @@ fn run_pipeline(rec_dir: &Path, run: &RunOpts) -> Option<RunOutput> {
                 storage.set_setting("asr.use_gpu", "true").unwrap();
             }
             Some(_) => {
-                let best = first_gpu.unwrap_or_else(|| "auto".into());
-                fly_app_lib::gpu::set_choice(&storage, &fly_app_lib::gpu::Choice::parse(&best))
-                    .unwrap();
+                let choice = fly_app_lib::gpu::Choice::parse(&first_gpu);
+                fly_app_lib::gpu::set_choice(&storage, &choice).unwrap();
             }
             None => {
                 storage.set_setting("asr.use_gpu", "false").unwrap();
@@ -3129,6 +3123,21 @@ fn compare_results(dir: &Path) {
 // ---------------------------------------------------------------------------
 // Unit tests (not #[ignore]d — pure parsing/scoring math, no artifacts)
 // ---------------------------------------------------------------------------
+
+/// The GPU Automatic would try first on this computer.
+#[cfg(windows)]
+fn first_gpu(state: &fly_app_lib::state::AppState) -> String {
+    let gpus = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(fly_app_lib::gpu::refresh_devices(state))
+        .expect("the Vulkan build lists the graphics cards");
+    gpus.first().expect("a graphics card").id.clone()
+}
+
+#[cfg(not(windows))]
+fn first_gpu(_: &fly_app_lib::state::AppState) -> String {
+    "auto".into()
+}
 
 #[cfg(test)]
 mod der_tests {
