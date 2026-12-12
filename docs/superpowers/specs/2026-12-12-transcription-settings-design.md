@@ -61,7 +61,7 @@ These are claims about output. Check each against real results before release. I
 
 ### 3.2 Settings › Transcripts › Spoken language
 
-`SettingsRow`, first in the section, `Select` at 230 px, saved with the draft. The helper has two lines: the one for the choice, then in `--text-3` "New recordings and imports start with this. If a transcript comes out wrong, change the language on that meeting and run it again."
+`SettingsRow`, first in the section, `Select` at 230 px, saved with the draft. The helper has two lines: the one for the choice, then in `--text-3` "For new recordings and imports. You can change it on any meeting and run the transcript again."
 
 Add "language hindi english spoken multilingual" to the section's search keywords, and "live captions" to Recording's.
 
@@ -110,14 +110,14 @@ Two choices, not three. "On" without automatic pausing would let captions cost s
 | Captions area | Text | Look |
 |---|---|---|
 | On | "Listening. This is a rough transcript; the full one arrives after you stop." | as today |
-| Paused | "Captions are paused because this computer is busy. You're still recording, and the full transcript will cover everything." | `--surface-2`, no wave |
+| Paused | Bold: "Captions paused: this computer is busy." Regular, on the next line: "You're still recording. The full transcript will cover everything." | `--surface-2`, no wave |
 | Resumed | Back to "Listening", and a centred line in the captions: "No captions from {m:ss} to {m:ss}" | hairlines each side |
-| Off | "Live captions are off. The full transcript arrives after you stop." | `--surface-2`, no wave, no badge |
+| Off | Bold: "Live captions are off." Regular, on the next line: "The full transcript arrives after you stop." | `--surface-2`, no wave, no badge |
 | Unavailable | the backend's message, as today | as today |
 
 - Today, a recording with captions turned off says "Listening" for ever, because the backend sends no status. The off state fixes that.
 - If "Transcribe when I stop" is off, end the sentences with "when you transcribe it" instead of "after you stop".
-- "You're still recording" is true only while audio is arriving. If the audio is also in trouble, the recording bar says so, and this line drops that clause.
+- "You're still recording" is true only while audio is arriving. If the audio is also in trouble, the recording bar says so, and this banner drops that sentence.
 - Paused background work keeps its current "Waiting to transcribe (recording comes first)…" line.
 
 ## 5. Smaller speech models
@@ -175,7 +175,8 @@ If capture no longer depends on volume, stop sending the "muted" and "volume is 
 | "I chose the wrong language. Now what?" | The Settings row says how to fix it, and the chip leads to the re-run |
 | "Hindi + English: both are written down" told me nothing | Reworded to say when to use it |
 | "Free up 510 MB" for a 570 MB download sounds like a trick, or a cleaner app | The title says what it is; both sizes and accuracy are stated; small savings stay in Settings |
-| "Captions stopped. Am I still recording?" | The paused line answers that, and the gap is marked |
+| "Captions stopped. Am I still recording?" | The paused banner states the cause in bold and answers this on its own line; the gap is marked |
+| "The language row is the longest text in Settings" | Its second line is shorter |
 | "(not found)" was cut off after a long GPU name | "Not found:" comes first |
 | The out-of-memory text was three sentences of diagnosis | What happened, then what to do |
 

@@ -545,6 +545,7 @@ body{margin:0;font-family:var(--font-sans);font-size:13px;background:var(--bg);c
 .mrow{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 0;border-top:1px solid var(--line-2)}.mrow:first-child{border-top:0}
 .mono{font-family:var(--font-mono);font-size:12.5px}
 .h2nd{display:block;margin-top:2px;color:var(--text-3)}
+.more{display:block;font-weight:400}
 </style></head><body>
 <header class="intro"><h1>Transcription settings</h1><p>Mockup for the 2026-12-12 design spec, light and dark. The language menus work; hardware names, sizes and times are examples.</p></header>
 <main class="cols"><section class="theme" data-theme="light"><h2>Light</h2></section><section class="theme" data-theme="dark"><h2>Dark</h2></section></main>
@@ -576,7 +577,7 @@ function view(){
  return `
 <h3>1. Settings › Transcripts</h3>
 <div class="fly-sgroup"><div class="fly-sgroup-body">
-${row("Spoken language",L.h+'<span class="h2nd">New recordings and imports start with this. If a transcript comes out wrong, change the language on that meeting and run it again.</span>',L.c)}
+${row("Spoken language",L.h+'<span class="h2nd">For new recordings and imports. You can change it on any meeting and run the transcript again.</span>',L.c)}
 ${row("Quality","Accurate on most meetings.",seg("Quality",["Fast","Balanced","Best"],"Balanced"))}
 ${row("Made on","Audio never leaves this computer.",seg("Made on",["This computer","Groq","Groq, then this computer"],"This computer"))}</div>
 <div class="fly-sgroup-adv fly-sgroup-body">
@@ -602,9 +603,9 @@ ${group(row("Transcribe when I stop","Starts the transcript as soon as a recordi
 <div class="bub">Let's go through the schedule.</div><div class="bub you" lang="hi">ठीक है, पहले budget देखते हैं।</div>
 <div class="gap">No captions from 12:04 to 14:30</div><div class="bub">The vendor call is on Tuesday.</div>
 <p class="cap">Captions paused</p>
-<div class="banner still"><span role="status">Captions are paused because this computer is busy. You're still recording, and the full transcript will cover everything.</span>${beta}</div>
+<div class="banner still"><span role="status">Captions paused: this computer is busy.<span class="more">You're still recording. The full transcript will cover everything.</span></span>${beta}</div>
 <p class="cap">Captions off</p>
-<div class="banner still"><span>Live captions are off. The full transcript arrives after you stop.</span></div></div>
+<div class="banner still"><span>Live captions are off.<span class="more">The full transcript arrives after you stop.</span></span></div></div>
 <p class="cap">At import</p>
 <div class="queue"><div class="qh"><div><div style="font-weight:700;font-size:13.5px">Imported media</div><div class="sub">Files are transcribed in this order. Drag to reorder.</div></div>${btn("Transcribe","primary")}</div>
 <div class="ql"><div class="t"><strong>Spoken language</strong><div class="sub">${I.h}</div></div>${I.c}</div><div class="qf">sample-interview.mp4<div class="sub" style="font-weight:400">148 MB</div></div></div>
