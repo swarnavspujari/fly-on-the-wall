@@ -159,6 +159,22 @@ export interface RecordingRef {
   duration_ms: number;
 }
 
+/** Live captions of the running recording (`live:status`, `live_status`). */
+export interface LiveStatus {
+  meeting_id: string;
+  /** paused: stopped for now, the computer is busy · off: turned off in
+   *  Settings › Recording (`live.enabled`). */
+  state: "ready" | "unavailable" | "paused" | "off";
+  detail: string;
+}
+
+/** A stretch that got no captions, sent when they come back (`live:gap`). */
+export interface LiveGap {
+  meeting_id: string;
+  start_ms: number;
+  end_ms: number;
+}
+
 /** prepare_playback: the file the player streams (absolute path). */
 export interface PlaybackSource {
   /** null until a two-channel recording's mix is built (needs_build). */

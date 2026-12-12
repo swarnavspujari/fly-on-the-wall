@@ -193,7 +193,7 @@ impl SherpaDiarizeEngine {
         turns: Vec<SpeakerTurn>,
         params: &VbxParams,
         prefix: &str,
-        must_pause: impl Fn() -> bool + Send + 'static,
+        must_pause: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Vec<SpeakerTurn>> {
         ensure_ort_dylib(&self.exe)?;
         let samples = crate::refine::read_wav_mono_16k(wav_path)
@@ -205,19 +205,25 @@ impl SherpaDiarizeEngine {
             prefix.to_string(),
         );
         // Dropping this future (the run was cancelled, or failed elsewhere)
-        // doesn't stop a blocking task, so it is told.
+        // doesn't stop a thread, so it is told.
         let dropped = StopOnDrop::default();
         let gone = dropped.0.clone();
-        // CPU-bound minute of work — off the async runtime.
-        let refined = tokio::task::spawn_blocking(move || {
-            crate::refine::refine_with_vbx(&samples, &turns, &model, threads, &params, &|| {
-                must_pause() || gone.load(Ordering::SeqCst)
-            })
-        })
-        .await
-        .map_err(|e| DiarizeError::Engine(format!("vbx refinement task failed: {e}")))?
-        .map_err(DiarizeError::Engine)?
-        .ok_or(DiarizeError::Paused)?;
+        // CPU-bound minute of work: off the async runtime, on a thread of its
+        // own so its priority can be lowered for good.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            fly_sidecar::lower_this_thread();
+            let stop = || must_pause() || gone.load(Ordering::SeqCst);
+            let refined =
+                crate::refine::refine_with_vbx(&samples, &turns, &model, threads, &params, &stop);
+            let _ = tx.send(refined);
+        });
+        let refined = rx
+            .await
+            // the sender goes with a thread that panicked
+            .map_err(|_| DiarizeError::Engine("vbx refinement task failed".into()))?
+            .map_err(DiarizeError::Engine)?
+            .ok_or(DiarizeError::Paused)?;
         Ok(refined
             .into_iter()
             .map(|mut t| {

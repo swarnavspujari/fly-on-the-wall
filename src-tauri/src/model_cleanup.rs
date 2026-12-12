@@ -120,7 +120,7 @@ impl Usage {
             ),
             use_gpu: get(crate::gpu::USE_GPU_KEY).as_deref() != Some("false"),
             parakeet: engine.as_deref().map(str::trim) == Some("parakeet"),
-            live_enabled: get("live.enabled").as_deref() != Some("false"),
+            live_enabled: get(crate::live::ENABLED_KEY).as_deref() != Some("false"),
             screen_recording: false,
             imports_waiting: false,
             video_job: false,

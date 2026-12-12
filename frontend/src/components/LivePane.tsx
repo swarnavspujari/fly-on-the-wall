@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import { textLang } from "../languageModel";
 import { HINDI_ENGLISH } from "../settingsModel";
+import type { LiveGap, LiveStatus } from "../types";
 import { Badge } from "./ui";
 import { fmtElapsed } from "./RecordingBar";
 
@@ -13,10 +14,33 @@ interface LiveSegment {
   start_ms: number;
 }
 
-interface LiveStatus {
-  meeting_id: string;
-  state: "ready" | "unavailable";
-  detail: string;
+/** The banner's words. Captions pause when the computer is busy, so the first
+ *  thing a pause must answer is "am I still recording?" — unless the audio is
+ *  in trouble too, which the recording bar says. */
+export function bannerText(
+  status: LiveStatus | null,
+  { audioTrouble, autoTranscribe }: { audioTrouble: boolean; autoTranscribe: boolean },
+): { title: string | null; text: string } {
+  const when = autoTranscribe ? "after you stop" : "when you transcribe it";
+  switch (status?.state) {
+    case "unavailable":
+      return { title: null, text: status.detail };
+    case "off":
+      return { title: "Live captions are off.", text: `The full transcript arrives ${when}.` };
+    case "paused":
+      return {
+        title: "Captions paused: this computer is busy.",
+        // (not "everything" when some of the audio is gone)
+        text: audioTrouble
+          ? "The full transcript will have everything that was recorded."
+          : "You're still recording. The full transcript will cover everything.",
+      };
+    default:
+      return {
+        title: null,
+        text: `Listening. This is a rough transcript; the full one arrives ${when}.`,
+      };
+  }
 }
 
 /** Live partial transcript while a recording runs (beta): channel-level
@@ -24,18 +48,24 @@ interface LiveStatus {
  *  Rendered inside the Transcript view as the design's "Listening" banner. */
 export default function LivePane({
   meetingId,
+  audioTrouble = false,
   language = null,
 }: {
   meetingId: string;
+  /** The recording bar is warning about the audio itself. */
+  audioTrouble?: boolean;
   /** What the meeting will be transcribed in, once known. */
   language?: string | null;
 }) {
   const [segments, setSegments] = useState<LiveSegment[]>([]);
+  const [gaps, setGaps] = useState<LiveGap[]>([]);
   const [status, setStatus] = useState<LiveStatus | null>(null);
+  const [autoTranscribe, setAutoTranscribe] = useState(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSegments([]);
+    setGaps([]);
     setStatus(null);
     const unSeg = listen<LiveSegment>("live:segment", (e) => {
       if (e.payload.meeting_id !== meetingId) return;
@@ -47,6 +77,14 @@ export default function LivePane({
       if (e.payload.meeting_id !== meetingId) return;
       setStatus(e.payload);
     });
+    const unGap = listen<LiveGap>("live:gap", (e) => {
+      if (e.payload.meeting_id !== meetingId) return;
+      setGaps((prev) => [...prev, e.payload]);
+    });
+    api
+      .getAsrSettings()
+      .then((s) => setAutoTranscribe(s.auto_transcribe))
+      .catch(() => {});
     // Catch up on a status emitted before this pane mounted (the live loop
     // can fail within the first second of a recording, ahead of the poll
     // that mounts this pane) — events alone would leave "Listening…" up
@@ -62,56 +100,79 @@ export default function LivePane({
     return () => {
       void unSeg.then((f) => f());
       void unStatus.then((f) => f());
+      void unGap.then((f) => f());
     };
   }, [meetingId]);
 
   useEffect(() => {
     scrollRef.current?.lastElementChild?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [segments]);
+  }, [segments, gaps]);
+
+  const stopped = status?.state === "paused" || status?.state === "off";
+  const listening = !stopped && status?.state !== "unavailable";
+  const banner = bannerText(status, { audioTrouble, autoTranscribe });
+  // what was said, with the stretches that got no captions in their place
+  const lines = [
+    ...segments.map((s) => ({ at: s.start_ms, segment: s, gap: null })),
+    ...gaps.map((g) => ({ at: g.start_ms, segment: null, gap: g })),
+  ].sort((a, b) => a.at - b.at);
 
   return (
     <div className="print:hidden">
-      {/* Listening banner — primary-soft with a small violet waveform + beta badge */}
+      {/* Listening banner — primary-soft with a small violet waveform + beta
+          badge; plain while captions are paused or off */}
       <div
         className="mb-4 flex items-center gap-3 rounded-lg border px-3.5 py-3"
-        style={{ background: "var(--primary-soft)", borderColor: "var(--primary-border)" }}
+        style={
+          stopped
+            ? { background: "var(--surface-2)", borderColor: "var(--line)" }
+            : { background: "var(--primary-soft)", borderColor: "var(--primary-border)" }
+        }
       >
-        <span className="inline-flex h-4 items-end gap-[3px]" aria-hidden="true">
-          {[0, 1, 2, 3].map((i) => (
-            <span
-              key={i}
-              className="w-[3px] rounded-full"
-              style={{
-                height: 16,
-                background: "var(--primary)",
-                transformOrigin: "bottom",
-                transform: "scaleY(.32)",
-                animation: `fly-wave .9s ease-in-out ${i * 0.12}s infinite`,
-              }}
-            />
-          ))}
-        </span>
-        <span
-          className="flex-1 text-[12.5px] font-semibold"
-          style={{ color: "var(--primary-soft-text)" }}
+        {!stopped && (
+          <span className="inline-flex h-4 items-end gap-[3px]" aria-hidden="true">
+            {[0, 1, 2, 3].map((i) => (
+              <span
+                key={i}
+                className="w-[3px] rounded-full"
+                style={{
+                  height: 16,
+                  background: "var(--primary)",
+                  transformOrigin: "bottom",
+                  transform: "scaleY(.32)",
+                  animation: `fly-wave .9s ease-in-out ${i * 0.12}s infinite`,
+                }}
+              />
+            ))}
+          </span>
+        )}
+        <div
+          role="status"
+          className={`flex-1 text-[12.5px] ${stopped ? "" : "font-semibold"}`}
+          style={{ color: stopped ? "var(--text-2)" : "var(--primary-soft-text)" }}
         >
-          {status?.state === "unavailable"
-            ? status.detail
-            : "Listening — live, rough transcript. Full diarized transcript arrives after Stop."}
-          {language === HINDI_ENGLISH && status?.state !== "unavailable" && (
-            <span className="mt-0.5 block font-normal">
-              Live captions get much of the Hindi wrong. The full transcript uses a better model.
-            </span>
+          {banner.title && (
+            <div className="font-semibold" style={{ color: "var(--text)" }}>
+              {banner.title}
+            </div>
           )}
-        </span>
-        <Badge tone="primary" uppercase>
-          beta
-        </Badge>
+          <div>{banner.text}</div>
+          {language === HINDI_ENGLISH && !stopped && status?.state !== "unavailable" && (
+            <div className="mt-0.5 font-normal">
+              Live captions get much of the Hindi wrong. The full transcript uses a better model.
+            </div>
+          )}
+        </div>
+        {status?.state !== "off" && (
+          <Badge tone="primary" uppercase>
+            beta
+          </Badge>
+        )}
       </div>
 
       {/* Live segments — channel-level bubbles */}
       <div ref={scrollRef}>
-        {segments.length === 0 && status?.state !== "unavailable" && (
+        {lines.length === 0 && listening && (
           <div
             className="flex items-center gap-2 py-2 text-[13px]"
             style={{ color: "var(--primary-soft-text)" }}
@@ -126,7 +187,20 @@ export default function LivePane({
             Listening — first passage lands after ~15 s of speech.
           </div>
         )}
-        {segments.map((s, i) => {
+        {lines.map(({ segment: s, gap }, i) => {
+          if (!s) {
+            return (
+              <div
+                key={`gap-${gap.start_ms}`}
+                className="mb-3.5 flex items-center gap-3 text-[12px]"
+                style={{ color: "var(--text-3)" }}
+              >
+                <span className="h-px flex-1" style={{ background: "var(--line)" }} />
+                No captions from {fmtElapsed(gap.start_ms)} to {fmtElapsed(gap.end_ms)}
+                <span className="h-px flex-1" style={{ background: "var(--line)" }} />
+              </div>
+            );
+          }
           const self = s.channel === "you";
           return (
             <div

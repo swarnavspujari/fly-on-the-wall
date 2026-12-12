@@ -12,6 +12,7 @@ const llmSettingsChanged = (): void => {
   window.dispatchEvent(new Event(LLM_SETTINGS_CHANGED_EVENT));
 };
 import type {
+  LiveStatus,
   CalendarAttendee,
   MeetingSeed,
   AppInfo,
@@ -147,11 +148,7 @@ export const api = {
   getMeetingsForNote: (noteId: string) => invoke<Meeting[]>("get_meetings_for_note", { noteId }),
   /** Latest live-caption status for a meeting (catch-up for the live pane —
    *  a status emitted before the pane mounted would otherwise be lost). */
-  liveStatus: (meetingId: string) =>
-    invoke<{ meeting_id: string; state: "ready" | "unavailable"; detail: string } | null>(
-      "live_status",
-      { meetingId },
-    ),
+  liveStatus: (meetingId: string) => invoke<LiveStatus | null>("live_status", { meetingId }),
   /** The file the player streams. `build` rebuilds a compressed recording's
    *  playback mix (on Play); without it, opening a note never does work. */
   preparePlayback: (meetingId: string, build: boolean) =>

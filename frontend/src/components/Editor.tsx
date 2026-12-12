@@ -45,6 +45,7 @@ import { api } from "../api";
 import { PRIVACY_CHANGED_EVENT, isKeptLocal, keepLocalTitle } from "../privacy";
 import { templateSections } from "../enhancedTrust";
 import { followedImportTitle } from "../importProgress";
+import { audioInTrouble } from "../recordingBar";
 import { fmtElapsed } from "./RecordingBar";
 import { Button, Modal, SectionLabel } from "./ui";
 import AttendeeEditor from "./AttendeeEditor";
@@ -1713,6 +1714,7 @@ export default function Editor({
                 <LivePane
                   meetingId={recStatus.meeting_id}
                   language={language && (language.saved ?? language.info.fallback)}
+                  audioTrouble={audioInTrouble(recStatus.warnings)}
                 />
               </div>
             )}

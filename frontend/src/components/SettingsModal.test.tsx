@@ -619,6 +619,43 @@ describe("RestartRequired", () => {
   });
 });
 
+describe("Recording › Live captions", () => {
+  const caption = () => $('[aria-label="Live captions"]')!;
+
+  it("is on by default, saves at once, and shows what was saved", async () => {
+    const set = vi.spyOn(api, "setAppSetting");
+    await open();
+    expect(caption().getAttribute("aria-checked")).toBe("true");
+    await click(caption());
+    expect(caption().getAttribute("aria-checked")).toBe("false");
+    expect(set).toHaveBeenCalledWith("live.enabled", "false");
+    expect(await api.getAppSetting("live.enabled")).toBe("false");
+    await click(caption());
+    expect(set).toHaveBeenLastCalledWith("live.enabled", "true");
+  });
+
+  it("opens switched off when captions were turned off", async () => {
+    await api.setAppSetting("live.enabled", "false");
+    await open();
+    expect(caption().getAttribute("aria-checked")).toBe("false");
+    await api.setAppSetting("live.enabled", "true");
+  });
+
+  it("goes back and says why when it can't be saved", async () => {
+    vi.spyOn(api, "setAppSetting").mockRejectedValueOnce("the database is busy");
+    await open();
+    await click(caption());
+    expect(caption().getAttribute("aria-checked")).toBe("true");
+    expect(host!.textContent).toContain("the database is busy");
+  });
+
+  it("is found by searching for it", async () => {
+    await open();
+    await type($<HTMLInputElement>("input[type=search]")!, "live captions");
+    expect(headings()).toEqual(["Recording"]);
+  });
+});
+
 describe("Recording › Remind me to tell people", () => {
   it("is on by default and saves under a ui. key", async () => {
     const set = vi.spyOn(api, "setAppSetting");
