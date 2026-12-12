@@ -96,7 +96,7 @@ pub fn enqueue(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> R
         } else {
             transcribing(state).then(|| WAITING_FOR_TURN.to_string())
         };
-        mark_waiting(state, on_stage, meeting_id, detail);
+        mark_if_queued(state, on_stage, meeting_id, detail);
     }
     state.jobs_notify.notify_one();
     Ok(())
@@ -193,6 +193,14 @@ fn settle(
     outcome: Result<fly_core::Transcript, String>,
 ) -> Tick {
     let meeting_id = meeting_id.to_string();
+    if !matches!(&outcome, Err(e) if paused_failure(e)) {
+        state.cloud_gave_up.lock().unwrap().remove(&meeting_id);
+    }
+    if matches!(&outcome, Err(e) if paused_failure(e)) && pause(state, on_stage, &meeting_id) {
+        tracing::info!(meeting_id, "transcription paused for a recording");
+        tell_the_queue(state, on_stage, WAITING_FOR_RECORDING);
+        return Tick::Paused(meeting_id);
+    }
     match outcome {
         Ok(_) => {
             // a cancel that landed after the last batch poll is moot now
@@ -200,24 +208,17 @@ fn settle(
             set_job_state(state, |s| s.mark_transcription_done(&meeting_id));
             Tick::Completed(meeting_id)
         }
-        Err(error) if cancelled_failure(&error) || cancel_pending(state, &meeting_id) => {
+        // (a pause that was refused is a cancel, or a job deleted meanwhile)
+        Err(error)
+            if cancelled_failure(&error)
+                || paused_failure(&error)
+                || cancel_pending(state, &meeting_id) =>
+        {
             tracing::info!(meeting_id, "transcription cancelled");
             state.pipeline_stage.lock().unwrap().remove(&meeting_id);
             state.cancel_requests.lock().unwrap().remove(&meeting_id);
             set_job_state(state, |s| s.delete_transcription_job(&meeting_id));
             Tick::Cancelled(meeting_id)
-        }
-        Err(error) if paused_failure(&error) => {
-            tracing::info!(meeting_id, "transcription paused for a recording");
-            set_job_state(state, |s| s.pause_transcription(&meeting_id));
-            mark_waiting(
-                state,
-                on_stage,
-                &meeting_id,
-                Some(WAITING_FOR_RECORDING.into()),
-            );
-            tell_the_queue(state, on_stage, WAITING_FOR_RECORDING);
-            Tick::Paused(meeting_id)
         }
         Err(error) => {
             tracing::error!(meeting_id, error = %error, "transcription pipeline failed");
@@ -283,7 +284,7 @@ async fn handle_tick(state: &AppState, on_stage: StageSink<'_>, tick: Tick) {
             error,
         } => {
             tracing::warn!(meeting_id, attempts, error = %error, "transcription retry queued");
-            mark_waiting(
+            mark_if_queued(
                 state,
                 on_stage,
                 &meeting_id,
@@ -745,12 +746,13 @@ fn take_consent_rerun(state: &AppState) -> Vec<String> {
 /// See [`take_consent_rerun`]: not while it's being transcribed, and not
 /// over a held transcription failure.
 fn consent_rerun_allowed(state: &AppState, meeting_id: &str) -> bool {
-    !state
-        .pipeline_stage
-        .lock()
-        .unwrap()
-        .contains_key(meeting_id)
-        && last_failure(state, meeting_id).is_none()
+    // in this order: the marker's lock is never held while taking storage's
+    last_failure(state, meeting_id).is_none()
+        && !state
+            .pipeline_stage
+            .lock()
+            .unwrap()
+            .contains_key(meeting_id)
 }
 
 /// Why this meeting's transcription last gave up: the error of a job parked
@@ -786,20 +788,23 @@ pub fn cancel(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> Re
     if state.ai_queue.remove_pending(meeting_id) {
         persist_ai_queue(state);
     }
-    let running = {
-        let stages = state.pipeline_stage.lock().unwrap();
-        matches!(stages.get(meeting_id).map(String::as_str), Some(s) if s != WAITING_STAGE)
-    };
-    if running {
-        state
-            .cancel_requests
-            .lock()
-            .unwrap()
-            .insert(meeting_id.to_string());
-        return Ok(true);
-    }
     let had_job = {
+        // One hold of the storage lock for the look and the act, against the
+        // worker putting a paused run back in the queue (`pause`): either it
+        // sees this cancel, or this sees the queued job.
         let storage = state.storage.lock().unwrap();
+        let running = {
+            let stages = state.pipeline_stage.lock().unwrap();
+            matches!(stages.get(meeting_id).map(String::as_str), Some(s) if s != WAITING_STAGE)
+        };
+        if running {
+            state
+                .cancel_requests
+                .lock()
+                .unwrap()
+                .insert(meeting_id.to_string());
+            return Ok(true);
+        }
         let job = storage
             .transcription_job(meeting_id)
             .map_err(|e| e.to_string())?;
@@ -945,16 +950,51 @@ pub(crate) fn recording_active(state: &AppState) -> bool {
     state.recording.lock().unwrap().is_some() || state.screen.lock().unwrap().is_some()
 }
 
-/// Tell every other queued meeting what it is waiting for now.
+/// Tell every queued meeting what it is waiting for now. Under the storage
+/// lock from the look to the mark (and the event): a meeting cancelled or
+/// deleted in between would be left marked as waiting with no job behind it,
+/// which blocks its purge and "Delete all my data" until a restart.
 fn tell_the_queue(state: &AppState, on_stage: StageSink<'_>, why: &str) {
-    let queued = state
-        .storage
-        .lock()
-        .unwrap()
-        .queued_transcription_ids()
-        .unwrap_or_default();
-    for id in queued {
+    let storage = state.storage.lock().unwrap();
+    for id in storage.queued_transcription_ids().unwrap_or_default() {
         mark_waiting(state, on_stage, &id, Some(why.to_string()));
+    }
+}
+
+/// Put a run that made way for a recording back at the front of the queue,
+/// unless it was cancelled (or its job deleted) meanwhile; false then.
+fn pause(state: &AppState, on_stage: StageSink<'_>, meeting_id: &str) -> bool {
+    let storage = state.storage.lock().unwrap();
+    if cancel_pending(state, meeting_id) {
+        return false;
+    }
+    match storage.pause_transcription(meeting_id) {
+        Ok(true) => {
+            let why = WAITING_FOR_RECORDING.to_string();
+            mark_waiting(state, on_stage, meeting_id, Some(why));
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            // still paused, not cancelled (that would delete the job): the
+            // next start of the app finds it running and queues it again
+            tracing::error!(meeting_id, error = %e, "pausing the transcription job failed");
+            true
+        }
+    }
+}
+
+/// Mark a meeting as waiting if its job (still) is: see [`tell_the_queue`].
+fn mark_if_queued(
+    state: &AppState,
+    on_stage: StageSink<'_>,
+    meeting_id: &str,
+    detail: Option<String>,
+) {
+    let storage = state.storage.lock().unwrap();
+    let job = storage.transcription_job(meeting_id).ok().flatten();
+    if job.is_some_and(|j| j.status == fly_storage::JOB_QUEUED) {
+        mark_waiting(state, on_stage, meeting_id, detail);
     }
 }
 
@@ -2083,6 +2123,76 @@ mod tests {
         );
         let job = storage.next_transcription_job().unwrap().unwrap();
         assert_eq!((job.attempts, job.last_error), (1, None));
+    }
+
+    /// The user cancels (or deletes the note) in the moment the run stops for
+    /// a recording: it ends as cancelled, with nothing left marked as waiting.
+    /// A marker without a job would keep the meeting from being purged, and
+    /// "Delete all my data" from running, until a restart.
+    #[test]
+    fn a_cancel_in_the_moment_of_a_pause_leaves_nothing_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let quiet = |_: PipelineProgress| {};
+        for job_already_gone in [false, true] {
+            let id = real_meeting(&state);
+            enqueue(&state, &quiet, &id).unwrap();
+            set_job_state(&state, |s| s.mark_transcription_running(&id));
+            if job_already_gone {
+                set_job_state(&state, |s| s.delete_transcription_job(&id));
+            } else {
+                let mut stages = state.pipeline_stage.lock().unwrap();
+                stages.insert(id.clone(), "transcribing".into());
+                drop(stages);
+                assert!(cancel(&state, &quiet, &id).unwrap());
+            }
+            let paused = Err(pipeline::PAUSED_MARKER.into());
+            let t = settle(&state, &quiet, &id, 0, paused);
+            assert!(matches!(t, Tick::Cancelled(_)), "{t:?}");
+            assert_eq!(stage_of(&state, &id), None);
+            let storage = state.storage.lock().unwrap();
+            assert!(storage.transcription_job(&id).unwrap().is_none());
+        }
+    }
+
+    /// The same for the meetings queued behind it, with the two racing.
+    #[test]
+    fn telling_the_queue_never_revives_a_cancelled_meeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let quiet = |_: PipelineProgress| {};
+        for _ in 0..150 {
+            let ids: Vec<String> = (0..4).map(|n| format!("m{n}")).collect();
+            for id in &ids {
+                enqueue(&state, &quiet, id).unwrap();
+            }
+            std::thread::scope(|s| {
+                s.spawn(|| tell_the_queue(&state, &quiet, WAITING_FOR_RECORDING));
+                s.spawn(|| ids.iter().for_each(|id| drop(cancel(&state, &quiet, id))));
+            });
+            let left = state.pipeline_stage.lock().unwrap().clone();
+            assert!(left.is_empty(), "marked with no job behind it: {left:?}");
+        }
+    }
+
+    /// A run that fell back from the cloud and is paused stays local when it
+    /// resumes; any other end forgets that.
+    #[test]
+    fn only_a_pause_remembers_that_the_cloud_gave_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let quiet = |_: PipelineProgress| {};
+        let id = real_meeting(&state);
+        for (error, kept) in [
+            (pipeline::PAUSED_MARKER, true),
+            ("whisper crashed", false),
+            (fly_asr::CANCELLED_MARKER, false),
+        ] {
+            enqueue(&state, &quiet, &id).unwrap();
+            state.cloud_gave_up.lock().unwrap().insert(id.clone());
+            settle(&state, &quiet, &id, 0, Err(error.into()));
+            assert_eq!(state.cloud_gave_up.lock().unwrap().contains(&id), kept);
+        }
     }
 
     /// Deleting the note of a paused transcription ends it on the spot: there
