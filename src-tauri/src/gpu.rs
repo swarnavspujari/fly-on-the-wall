@@ -238,6 +238,7 @@ pub fn key(device_id: &str, model_id: &str) -> String {
     format!("{device_id}|{model_id}")
 }
 
+#[cfg(any(windows, test))]
 fn tests(storage: &Storage) -> BTreeMap<String, SpeedTest> {
     read_json(storage, TESTS_KEY)
 }
