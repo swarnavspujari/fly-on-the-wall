@@ -101,17 +101,14 @@ impl TranscriptionEngine for WhisperCppEngine {
 /// Changing any of it changes the words, so [`HINDI_ENGLISH_PLAN`] (part of
 /// the checkpoint key) must change too.
 ///
-/// The prompt shows whisper a Hindi sentence that keeps its English words in
-/// Latin script, with the Hindi itself reduced to question marks. That is not
-/// a mistake: whisper-cli reads its arguments through the Windows code page,
-/// so this is what it received in every measurement, and passing the real
-/// Hindi text (through its response file) was worse: 21.1 against 18.4 % word
-/// errors over five recordings. Spelled out, it is the same on every system.
-///
-/// A prompt needs some context allowance (`-mc 0` discards it); the rest of
-/// the 48 tokens is too little for a bad window to spread far.
+/// "Hello, in today's meeting we'll discuss the project's status and next
+/// steps": Hindi in Devanagari, its English words in Latin script, so that is
+/// how whisper goes on. Without it, Hindi it hears as Urdu comes out in Arabic
+/// script, at times even when told to write Hindi. A prompt needs some context
+/// allowance (`-mc 0` discards it); this one fills the 48 tokens, which leaves
+/// nothing of a bad window to spread to the next.
 const HINDI_ENGLISH_PROMPT: &str =
-    "??????, ?? ?? meeting ??? ?? project ?? status ?? next steps discuss ???????";
+    "नमस्ते, आज की meeting में हम project का status और next steps discuss करेंगे।";
 const HINDI_ENGLISH_MAX_CONTEXT: i32 = 48;
 const HINDI_ENGLISH_PLAN: &str = "1";
 
@@ -120,7 +117,8 @@ struct Decode<'a> {
     language: &'a str,
     max_context: Option<i32>,
     prompt: Option<&'a str>,
-    /// Put the prompt before every 30 s window, not just the first.
+    /// Put the prompt before every 30 s window, not just the first, and hand
+    /// it over as it is (see [`response_file`]).
     carry_prompt: bool,
 }
 
@@ -159,14 +157,35 @@ fn cli_args(
     args
 }
 
+/// whisper-cli reads its command line through the Windows code page, which
+/// turns a Hindi prompt into question marks, but takes the same arguments as
+/// bytes from a file, one a line (`whisper-cli @file`). `None` where argv is
+/// UTF-8 anyway, and for every other run: their command line stays as it was.
+fn response_file(args: &[std::ffi::OsString], decode: &Decode<'_>) -> Option<String> {
+    (cfg!(windows) && decode.carry_prompt).then(|| {
+        args.iter()
+            .map(|a| format!("{}\n", a.to_string_lossy()))
+            .collect()
+    })
+}
+
 /// The pieces of a Hindi + English recording whisper took for a third
-/// language. Mostly Hindi heard as Urdu, which it then writes in Arabic
-/// script.
+/// language, or wrote in Urdu's Arabic script all the same. Mostly Hindi heard
+/// as Urdu.
 fn other_languages(results: &[RawTranscript]) -> Vec<usize> {
-    let expected = |l: &str| l == "hi" || l == "en";
+    let expected = |r: &RawTranscript| {
+        r.language
+            .as_deref()
+            .is_some_and(|l| l == "hi" || l == "en")
+            && !r.words.iter().any(|w| w.text.chars().any(is_arabic))
+    };
     (0..results.len())
-        .filter(|&i| !results[i].language.as_deref().is_some_and(expected))
+        .filter(|&i| !expected(&results[i]))
         .collect()
+}
+
+fn is_arabic(c: char) -> bool {
+    matches!(c, '\u{0600}'..='\u{06ff}' | '\u{0750}'..='\u{077f}' | '\u{fb50}'..='\u{fdff}')
 }
 
 /// Deletes the files of one whisper-cli run when dropped.
@@ -237,7 +256,12 @@ impl WhisperCppEngine {
             .iter()
             .map(|out| PathBuf::from(format!("{}.json", out.display())))
             .collect();
-        let _temp = TempFiles(wavs.iter().chain(&jsons).cloned().collect());
+        let args_file = std::env::temp_dir().join(format!(
+            "flyonthewall-whisper-{}.args",
+            uuid::Uuid::new_v4()
+        ));
+        let temp = wavs.iter().chain(&jsons).chain([&args_file]);
+        let _temp = TempFiles(temp.cloned().collect());
         for (wav, samples) in wavs.iter().zip(pieces) {
             fly_audio::mix::write_wav_mono_16(wav, samples, rate)
                 .map_err(|e| AsrError::Engine(format!("write chunk wav: {e}")))?;
@@ -248,23 +272,25 @@ impl WhisperCppEngine {
         let paths: Vec<&Path> = std::iter::once(&self.model)
             .chain(&wavs)
             .chain(&outs)
+            .chain([&args_file])
             .map(PathBuf::as_path)
             .collect();
         let sp = fly_sidecar::prepare(&paths).map_err(AsrError::Engine)?;
-        let (wav_args, out_args) = sp.args[1..].split_at(wavs.len());
+        let (wav_args, rest) = sp.args[1..].split_at(wavs.len());
+        let (out_args, args_file_arg) = rest.split_at(outs.len());
         let mut cmd = tokio::process::Command::new(&self.exe);
         if let Some(dir) = &sp.current_dir {
             cmd.current_dir(dir);
         }
-        cmd.args(cli_args(
-            &sp.args[0],
-            wav_args,
-            out_args,
-            self.threads,
-            decode,
-        ));
+        let mut args = cli_args(&sp.args[0], wav_args, out_args, self.threads, decode);
         if self.force_cpu {
-            cmd.arg("-ng");
+            args.push("-ng".into());
+        }
+        if let Some(lines) = response_file(&args, decode) {
+            std::fs::write(&args_file, lines)?;
+            cmd.arg(format!("@{}", args_file_arg[0].display()));
+        } else {
+            cmd.args(args);
         }
         #[cfg(windows)]
         {
@@ -667,6 +693,7 @@ mod tests {
             "-m m.bin -f a.wav -oj -of a -ml 1 -sow -t 8 -l en -mc 0"
         );
         // live captions: detected, with the last words as the prompt
+        assert!(response_file(&[], &decode).is_none());
         decode.language = "auto";
         decode.max_context = None;
         decode.prompt = Some("so far");
@@ -690,7 +717,18 @@ mod tests {
             "-m m.bin -f a.wav -f b.wav -oj -of a -of b -ml 1 -sow -t 8 -l auto -mc 48 \
              --carry-initial-prompt --prompt p"
         );
-        assert!(HINDI_ENGLISH_PROMPT.is_ascii(), "argv is not UTF-8");
+        // as a file on Windows: one argument a line, the prompt intact
+        let hindi = Decode {
+            prompt: Some(HINDI_ENGLISH_PROMPT),
+            ..decode
+        };
+        let args = cli_args(Path::new("m.bin"), &[], &[], 8, &hindi);
+        let file = response_file(&args, &hindi);
+        assert_eq!(file.is_some(), cfg!(windows));
+        if let Some(file) = file {
+            assert!(file.starts_with("-m\nm.bin\n"));
+            assert!(file.ends_with(&format!("--prompt\n{HINDI_ENGLISH_PROMPT}\n")));
+        }
     }
 
     #[test]
@@ -703,6 +741,14 @@ mod tests {
         let found = [Some("hi"), Some("ur"), Some("en"), None, Some("cy")].map(of);
         assert_eq!(other_languages(&found), [1, 3, 4]);
         assert!(other_languages(&found[..1]).is_empty());
+        // Hindi by its own account, but written as Urdu
+        let mut urdu = of(Some("hi"));
+        urdu.words = vec![Word {
+            text: "\u{628}\u{627}\u{6c1}\u{631}".into(),
+            start_ms: 0,
+            end_ms: 100,
+        }];
+        assert_eq!(other_languages(&[urdu]), [0]);
     }
 
     #[test]
