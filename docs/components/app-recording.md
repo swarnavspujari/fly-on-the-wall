@@ -9,7 +9,7 @@ This feature turns a Record press into a meeting row plus a meeting folder of pe
 ## Files it owns
 - `src-tauri/src/recording.rs` — `ActiveRecording`, `RecordingStatus`, `MeetingSeed`, `seed_attendees`, `start_recording_impl`, and 11 commands.
 - `src-tauri/src/live.rs` — the live-caption loop (`spawn`/`run`), its engine-agnostic core `LiveCaptioner` (cursors, chunking, transcription → `ChunkOutcome`), `live_engine`, `take_chunk`, `LiveStatus`, and the `live_status` command.
-- `src-tauri/src/caption_guard.rs` — `CaptionGuard`: when captions pause to protect the recording and when they come back (pure, unit-tested).
+- `src-tauri/src/caption_guard.rs` — `CaptionGuard`: when captions pause on a busy computer and when they come back (pure, unit-tested).
 - `src-tauri/tests/contention_bench.rs` — the local contention benchmark (spec v2.5 row 3.3b, §4.2a #3); see Tests.
 
 ## Surface area

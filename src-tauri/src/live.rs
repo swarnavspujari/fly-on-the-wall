@@ -7,8 +7,8 @@
 //! Always uses the small (Light-tier) model regardless of the ASR tier: live
 //! chunks must transcribe faster than they accumulate on laptop CPUs.
 //!
-//! Captions never cost a recording its audio: they pause while the computer is
-//! busy or the capture loses audio (`caption_guard`). The user can turn them
+//! Captions make way: they pause while the computer is busy or the capture
+//! loses audio (`caption_guard`). The user can turn them
 //! off and on at any time, also while recording ([`ENABLED_KEY`]). What was said
 //! meanwhile gets no captions (`live:gap`); it is in the full transcript.
 
@@ -63,7 +63,7 @@ pub enum State {
     Ready,
     /// The engine can't run; `detail` says why.
     Unavailable,
-    /// Stopped for now to protect the recording.
+    /// Stopped for now: the computer is busy.
     Paused,
     /// Turned off by the user.
     Off,

@@ -1,8 +1,11 @@
-//! When live captions stop so the recording doesn't suffer.
+//! When live captions pause on a busy computer.
 //!
-//! Captions are a convenience; the recording can't be made again. Two signs
-//! pause them: the capture lost audio, or the processor has been full for a
-//! while. They come back once it has been calm for a while, and every pause
+//! With the processor full they are of no use: in a test they came more than
+//! two minutes late. And they are a convenience, while the recording can't be
+//! made again, so they also go when the capture loses audio. (That it loses
+//! less without them is a precaution, not a measurement: in the same test it
+//! did not.) Two signs pause them: lost audio, or a processor that has been
+//! full for a while. They come back once it has been calm for a while, and every pause
 //! makes the next wait longer, so a computer that can't keep up isn't put to
 //! the test again every half minute.
 

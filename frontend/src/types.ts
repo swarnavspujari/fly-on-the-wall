@@ -162,7 +162,7 @@ export interface RecordingRef {
 /** Live captions of the running recording (`live:status`, `live_status`). */
 export interface LiveStatus {
   meeting_id: string;
-  /** paused: stopped for now, to protect the recording · off: turned off in
+  /** paused: stopped for now, the computer is busy · off: turned off in
    *  Settings › Recording (`live.enabled`). */
   state: "ready" | "unavailable" | "paused" | "off";
   detail: string;

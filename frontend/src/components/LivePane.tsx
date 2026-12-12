@@ -12,7 +12,7 @@ interface LiveSegment {
   start_ms: number;
 }
 
-/** The banner's words. Captions pause to protect the recording, so the first
+/** The banner's words. Captions pause when the computer is busy, so the first
  *  thing a pause must answer is "am I still recording?" — unless the audio is
  *  in trouble too, which the recording bar says. */
 export function bannerText(
