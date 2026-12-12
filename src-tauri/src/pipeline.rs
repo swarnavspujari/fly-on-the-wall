@@ -544,13 +544,13 @@ async fn run_inner(
     pause_point(state)?;
     // Set when this run resumes one in which the cloud had already failed.
     let cloud_gave_up = state.cloud_gave_up.lock().unwrap().contains(meeting_id);
-    // The GPU speed test cuts its sample from whichever recording exists
-    // (same pick order as the pipeline's inputs below).
-    let sample_src: PathBuf = mic_wav
-        .clone()
-        .or_else(|| system_wav.clone())
-        .or_else(|| mixed_wav.clone())
-        .expect("checked above: at least one recording file exists");
+    // The GPU speed test cuts its sample from one of these. All of them: in a
+    // meeting the user only listened to, the microphone holds no speech.
+    let sample_srcs: Vec<PathBuf> = [&mic_wav, &system_wav, &mixed_wav]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
 
     // Cooperative cancellation: the delete/cancel commands drop this meeting
     // id into `cancel_requests` (cleared when the meeting is queued afresh);
@@ -597,7 +597,7 @@ async fn run_inner(
                     &model_id,
                     threads,
                     &opts,
-                    &sample_src,
+                    &sample_srcs,
                     use_gpu,
                     &cancelled,
                 )
@@ -697,7 +697,7 @@ async fn run_inner(
             &model_id,
             threads,
             &opts,
-            &sample_src,
+            &sample_srcs,
             use_gpu,
             &cancelled,
         )
@@ -1794,7 +1794,7 @@ async fn local_tiers(
     model_id: &str,
     threads: usize,
     opts: &TranscribeOptions,
-    sample_src: &Path,
+    sample_srcs: &[PathBuf],
     use_gpu: bool,
     cancel: fly_asr::CancelFn<'_>,
 ) -> LocalTiers {
@@ -1818,7 +1818,7 @@ async fn local_tiers(
                 model_id,
                 threads,
                 opts,
-                sample_src,
+                sample_srcs,
                 cancel,
             },
         )
@@ -1830,7 +1830,7 @@ async fn local_tiers(
     let (gpus, gpu_failures, failures) = (plan.tiers, plan.failed, plan.failures);
     #[cfg(not(target_os = "windows"))]
     let (gpus, gpu_failures): (Vec<gpu::GpuTier>, _) = {
-        let _ = (on_stage, on_model, meeting_id, opts, sample_src, cancel);
+        let _ = (on_stage, on_model, meeting_id, opts, sample_srcs, cancel);
         (Vec::new(), Vec::new())
     };
 
