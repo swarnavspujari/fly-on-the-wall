@@ -223,6 +223,117 @@ fn pause_point(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+/// The transcription and the diarization of one track (or channel pair), one
+/// after the other or `side_by_side`. The result is the same either way: they
+/// share nothing but the audio.
+///
+/// `on_diarizing` is told when only diarization is left, so the progress shown
+/// is the transcription's while there is any.
+///
+/// Side by side, whichever fails first ends the run and stops the other; what
+/// each had finished is in its checkpoint. A pause for a recording is the
+/// exception: the diarization sidecar is let finish (at idle priority), since
+/// its work can't be kept in part. `on_paused` is told, and if the recording
+/// ends before the sidecar does, `listen` is started again (it resumes from
+/// its checkpoints) rather than left waiting.
+#[allow(clippy::too_many_arguments)]
+async fn transcribe_and_diarize<T, Hearing>(
+    listen: impl Fn() -> Hearing,
+    tell_apart: impl std::future::Future<Output = Result<Vec<fly_core::SpeakerTurn>, String>>,
+    side_by_side: bool,
+    cancelled: fly_asr::CancelFn<'_>,
+    recording: fly_asr::CancelFn<'_>,
+    on_diarizing: &(dyn Fn() + Send + Sync),
+    on_paused: &(dyn Fn() + Send + Sync),
+) -> Result<(T, Vec<fly_core::SpeakerTurn>), String>
+where
+    Hearing: std::future::Future<Output = Result<T, String>>,
+{
+    let stop = || fly_asr::AsrError::Cancelled.to_string();
+    let recording_over = || !recording();
+    // a cancel ends diarization at once (dropping it stops the sidecar)
+    let tell_apart = async {
+        tokio::select! {
+            turns = tell_apart => turns,
+            () = until(cancelled) => Err(stop()),
+        }
+    };
+    tokio::pin!(tell_apart);
+    let mut turns = None;
+    let heard = loop {
+        let mut hearing = std::pin::pin!(listen());
+        let heard = loop {
+            tokio::select! {
+                biased;
+                heard = &mut hearing => break heard,
+                done = &mut tell_apart, if side_by_side && turns.is_none() => match done {
+                    // a pause: the transcription comes to its own, or (in the
+                    // cloud) goes on to the end
+                    Err(e) if e != PAUSED_MARKER => return Err(e),
+                    done => turns = Some(done),
+                },
+            }
+        };
+        match heard {
+            Err(e) if e == PAUSED_MARKER && side_by_side && turns.is_none() => {
+                on_paused();
+                tokio::select! {
+                    biased;
+                    done = &mut tell_apart => {
+                        done?;
+                        return Err(e);
+                    }
+                    () = until(&recording_over) => {}
+                }
+            }
+            heard => break heard?,
+        }
+    };
+    // ASR checks between batches; catch a cancel that landed after the last
+    // one before spending minutes on diarization.
+    if cancelled() {
+        return Err(stop());
+    }
+    let turns = match turns {
+        Some(turns) => turns?,
+        None => {
+            on_diarizing();
+            tell_apart.await?
+        }
+    };
+    Ok((heard, turns))
+}
+
+/// Completes once `condition` holds.
+pub(crate) async fn until(condition: fly_asr::CancelFn<'_>) {
+    while !condition() {
+        tokio::time::sleep(STEP_ASIDE_POLL).await;
+    }
+}
+
+/// `transcribe`, and afterwards remember how its GPUs did. Also when it is given
+/// up halfway because the diarization beside it failed or the run was
+/// cancelled: a GPU that failed or hung until then must not start the retry
+/// with a clean slate.
+async fn and_judge_gpus<T>(
+    state: &AppState,
+    asr: &GuardedAsr,
+    transcribe: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    struct GivenUp<'a>(&'a AppState, &'a GuardedAsr);
+    impl Drop for GivenUp<'_> {
+        fn drop(&mut self) {
+            self.1
+                .record_gpu_outcome(&self.0.storage.lock().unwrap(), false);
+        }
+    }
+    let given_up = GivenUp(state, asr);
+    let heard = transcribe.await;
+    std::mem::forget(given_up);
+    pin_failed_gpu(state, asr, heard.as_ref().err());
+    heard
+}
+
 /// Remember how the GPUs did (`gpu::record_runtime_failure`): one that keeps
 /// failing is paused, one that worked starts with a clean slate. Not when the
 /// transcription itself failed (`error`): then the GPU may not be what's wrong.
@@ -650,7 +761,41 @@ async fn run_inner(
     };
 
     let capturing = || recording_active(state);
-    let pin_failed_gpu = |error: Option<&String>| pin_failed_gpu(state, &asr, error);
+
+    // Who spoke when. "Just you": no far-end speakers exist, so the engine
+    // run is skipped and everything is attributed to You.
+    let tell_apart = |track: &Path, speakers: Option<usize>| {
+        let (track, diarizer) = (track.to_path_buf(), &diarizer);
+        async move {
+            if hint.just_you() {
+                return Ok(Vec::new());
+            }
+            pause_point(state)?;
+            let turns = diarizer
+                .diarize(&track, &diarize_opts(speakers))
+                .await
+                .map_err(diarize_error)?;
+            Ok(fly_diarize::drop_dust_clusters(turns))
+        }
+    };
+    // Diarization is CPU work that needs only the audio. With the decoder on
+    // a GPU or in the cloud it runs meanwhile; a CPU decoder wants every core
+    // it is given, so there it comes after. Decided by the engine the run
+    // starts with: if that one fails over to the CPU part-way, the two share
+    // the cores (both below normal priority) for as long as diarization lasts.
+    let side_by_side = asr.tier_kind() != TierKind::Cpu;
+    let diarizing = || emit_stage(state, on_stage, meeting_id, "diarizing", None);
+    // An event only: the run is still going (its diarization is), so it keeps
+    // its marker, and a cancel goes through it.
+    let paused = || {
+        on_stage(PipelineProgress {
+            meeting_id: meeting_id.into(),
+            stage: crate::scheduler::WAITING_STAGE.into(),
+            detail: Some(crate::scheduler::WAITING_FOR_RECORDING.into()),
+            done: false,
+            error: None,
+        })
+    };
 
     if per_channel {
         let mic_16k = prep(mic_wav.as_ref().unwrap(), "mic.16k.wav")?;
@@ -658,70 +803,61 @@ async fn run_inner(
         let sys_16k = prep(system_wav.as_ref().unwrap(), "system.16k.wav")?;
         intermediates.extend([mic_16k.clone(), sys_16k.clone()]);
 
-        emit_stage(
-            state,
-            on_stage,
-            meeting_id,
-            "transcribing",
-            Some("your microphone".into()),
-        );
-        let mic_raw = guard_loops(
-            asr.transcribe(
-                &mic_16k,
-                &opts,
-                &on_fallback,
-                &progress_detail(Some("your microphone")),
-                &cancelled,
-                &capturing,
-            )
-            .await
-            .inspect_err(|e| pin_failed_gpu(Some(e)))?,
-            "mic",
-        );
-        language = language.or(mic_raw.language.clone());
-
-        emit_stage(
-            state,
-            on_stage,
-            meeting_id,
-            "transcribing",
-            Some("other participants".into()),
-        );
-        let sys_raw = guard_loops(
-            asr.transcribe(
-                &sys_16k,
-                &opts,
-                &on_fallback,
-                &progress_detail(Some("other participants")),
-                &cancelled,
-                &capturing,
-            )
-            .await
-            .inspect_err(|e| pin_failed_gpu(Some(e)))?,
-            "system",
-        );
-        language = language.or(sys_raw.language.clone());
-
-        pin_failed_gpu(None);
-        // ASR checks between batches; catch a cancel that landed after the
-        // last batch before spending minutes on diarization.
-        if cancelled() {
-            return Err(fly_asr::AsrError::Cancelled.to_string());
-        }
-        emit_stage(state, on_stage, meeting_id, "diarizing", None);
-        // "Just you": no far-end speakers exist, so the engine run is skipped
-        // entirely and any surviving far-end speech is attributed to You.
-        let turns = if hint.just_you() {
-            Vec::new()
-        } else {
-            pause_point(state)?;
-            fly_diarize::drop_dust_clusters(
-                diarizer
-                    .diarize(&sys_16k, &diarize_opts(hint.system_clusters()))
-                    .await
-                    .map_err(diarize_error)?,
-            )
+        let transcribe = || async {
+            emit_stage(
+                state,
+                on_stage,
+                meeting_id,
+                "transcribing",
+                Some("your microphone".into()),
+            );
+            let mic_raw = guard_loops(
+                asr.transcribe(
+                    &mic_16k,
+                    &opts,
+                    &on_fallback,
+                    &progress_detail(Some("your microphone")),
+                    &cancelled,
+                    &capturing,
+                )
+                .await?,
+                "mic",
+            );
+            emit_stage(
+                state,
+                on_stage,
+                meeting_id,
+                "transcribing",
+                Some("other participants".into()),
+            );
+            let sys_raw = guard_loops(
+                asr.transcribe(
+                    &sys_16k,
+                    &opts,
+                    &on_fallback,
+                    &progress_detail(Some("other participants")),
+                    &cancelled,
+                    &capturing,
+                )
+                .await?,
+                "system",
+            );
+            Ok((mic_raw, sys_raw))
         };
+        let listen = || and_judge_gpus(state, &asr, transcribe());
+        let ((mic_raw, sys_raw), turns) = transcribe_and_diarize(
+            listen,
+            tell_apart(&sys_16k, hint.system_clusters()),
+            side_by_side,
+            &cancelled,
+            &capturing,
+            &diarizing,
+            &paused,
+        )
+        .await?;
+        language = language
+            .or(mic_raw.language.clone())
+            .or(sys_raw.language.clone());
 
         // Cross-talk de-dup (§6.4, E1). Without a headset the built-in mic
         // re-captures the far-end played through the speakers, so the far-end
@@ -786,31 +922,35 @@ async fn run_inner(
         intermediates.push(track_16k.clone());
 
         emit_stage(state, on_stage, meeting_id, "transcribing", None);
-        let raw = guard_loops(
-            asr.transcribe(
-                &track_16k,
-                &opts,
-                &on_fallback,
-                &progress_detail(None),
-                &cancelled,
-                &capturing,
-            )
-            .await
-            .inspect_err(|e| pin_failed_gpu(Some(e)))?,
-            "mixed",
-        );
+        let transcribe = || async {
+            let raw = asr
+                .transcribe(
+                    &track_16k,
+                    &opts,
+                    &on_fallback,
+                    &progress_detail(None),
+                    &cancelled,
+                    &capturing,
+                )
+                .await?;
+            Ok(guard_loops(raw, "mixed"))
+        };
+        let listen = || and_judge_gpus(state, &asr, transcribe());
+        let (raw, turns) = transcribe_and_diarize(
+            listen,
+            tell_apart(&track_16k, hint.mixed_clusters()),
+            side_by_side,
+            &cancelled,
+            &capturing,
+            &diarizing,
+            &paused,
+        )
+        .await?;
         language = raw.language.clone();
 
-        pin_failed_gpu(None);
-        // ASR checks between batches; catch a cancel that landed after the
-        // last batch before spending minutes on diarization.
-        if cancelled() {
-            return Err(fly_asr::AsrError::Cancelled.to_string());
-        }
-        emit_stage(state, on_stage, meeting_id, "diarizing", None);
+        emit_stage(state, on_stage, meeting_id, "aligning", None);
         if hint.just_you() {
-            // single track, just the user: everything is You, no engine run
-            emit_stage(state, on_stage, meeting_id, "aligning", None);
+            // single track, just the user: everything is You
             let segments = segments_from_single_speaker(&raw.words, MIC_SPEAKER_KEY, &align_opts);
             speakers.push(Speaker {
                 key: MIC_SPEAKER_KEY.into(),
@@ -818,15 +958,6 @@ async fn run_inner(
             });
             channels.push(segments);
         } else {
-            pause_point(state)?;
-            let turns = fly_diarize::drop_dust_clusters(
-                diarizer
-                    .diarize(&track_16k, &diarize_opts(hint.mixed_clusters()))
-                    .await
-                    .map_err(diarize_error)?,
-            );
-
-            emit_stage(state, on_stage, meeting_id, "aligning", None);
             let segments = align_words_to_speakers(&raw.words, &turns, &align_opts);
             collect_speakers(&mut speakers, &segments);
             channels.push(segments);
@@ -1363,6 +1494,11 @@ impl GuardedAsr {
             Some(model) => format!("{base}:{model}"),
             None => base.to_string(),
         }
+    }
+
+    /// Where the next decode runs.
+    fn tier_kind(&self) -> TierKind {
+        tier_kind(&self.tiers[*self.active.lock().unwrap()])
     }
 
     /// The run started in the cloud and a local engine took over.
@@ -1935,6 +2071,226 @@ mod tests {
         }
     }
 
+    // ------------------------------------ transcription beside diarization
+
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::time::Duration;
+    use tokio::time::sleep;
+
+    fn one_turn() -> Vec<fly_core::SpeakerTurn> {
+        vec![fly_core::SpeakerTurn {
+            speaker_key: "spk_0".into(),
+            start_ms: 0,
+            end_ms: 900,
+        }]
+    }
+
+    /// Set when dropped: a stand-in for a sidecar that must not be left
+    /// behind (or cut off).
+    struct Running<'a>(&'a AtomicBool);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    type Outcome = Result<(&'static str, Vec<fly_core::SpeakerTurn>), String>;
+
+    async fn both<H: std::future::Future<Output = Result<&'static str, String>>>(
+        listen: impl Fn() -> H,
+        tell_apart: impl std::future::Future<Output = Result<Vec<fly_core::SpeakerTurn>, String>>,
+        side_by_side: bool,
+        cancelled: fly_asr::CancelFn<'_>,
+        recording: fly_asr::CancelFn<'_>,
+    ) -> (Outcome, Vec<&'static str>) {
+        let told = std::sync::Mutex::new(Vec::new());
+        let on_diarizing = || told.lock().unwrap().push("diarizing");
+        let on_paused = || told.lock().unwrap().push("paused");
+        let run = transcribe_and_diarize(
+            listen,
+            tell_apart,
+            side_by_side,
+            cancelled,
+            recording,
+            &on_diarizing,
+            &on_paused,
+        );
+        let out = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("it ends");
+        (out, told.into_inner().unwrap())
+    }
+
+    /// Each side waits for the other to have started: only possible when they
+    /// overlap. The same two sides one after the other give the same result.
+    #[tokio::test(start_paused = true)]
+    async fn side_by_side_really_overlaps_and_the_result_is_the_same() {
+        let (asr_on, diar_on) = (AtomicBool::new(false), AtomicBool::new(false));
+        let meet = |me: &AtomicBool, other: &AtomicBool| {
+            me.store(true, SeqCst);
+            other.load(SeqCst)
+        };
+        let listen = || async {
+            while !meet(&asr_on, &diar_on) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            Ok("words")
+        };
+        let tell_apart = async {
+            while !meet(&diar_on, &asr_on) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            sleep(Duration::from_secs(5)).await;
+            Ok(one_turn())
+        };
+        let (overlapped, told) = both(listen, tell_apart, true, &|| false, &|| true).await;
+        // the transcription ended first: only then is it "diarizing"
+        assert_eq!(told, ["diarizing"]);
+
+        let heard = AtomicBool::new(false);
+        let listen = || async {
+            sleep(Duration::from_secs(5)).await;
+            heard.store(true, SeqCst);
+            Ok("words")
+        };
+        let tell_apart = async {
+            assert!(
+                heard.load(SeqCst),
+                "a CPU decoder has the machine to itself"
+            );
+            Ok(one_turn())
+        };
+        let (serial, _) = both(listen, tell_apart, false, &|| false, &|| true).await;
+        assert_eq!(overlapped, serial);
+    }
+
+    /// A failure on either side, or a cancel, ends the run at once and takes
+    /// the other side's process with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_or_a_cancel_stops_both_sides() {
+        let minutes = || sleep(Duration::from_secs(600));
+        let stopped = AtomicBool::new(false);
+        let listen = || async {
+            sleep(Duration::from_secs(1)).await;
+            Err::<&str, _>("whisper crashed".to_string())
+        };
+        let tell_apart = async {
+            let _running = Running(&stopped);
+            minutes().await;
+            Ok(one_turn())
+        };
+        let (out, _) = both(listen, tell_apart, true, &|| false, &|| true).await;
+        assert_eq!(out, Err("whisper crashed".into()));
+        assert!(stopped.load(SeqCst));
+
+        let stopped = AtomicBool::new(false);
+        let listen = || async {
+            let _running = Running(&stopped);
+            minutes().await;
+            Ok("words")
+        };
+        let tell_apart = async {
+            sleep(Duration::from_secs(1)).await;
+            Err("sherpa crashed".to_string())
+        };
+        let (out, _) = both(listen, tell_apart, true, &|| false, &|| true).await;
+        assert_eq!(out, Err("sherpa crashed".into()));
+        assert!(stopped.load(SeqCst));
+
+        // cancelled while only diarization is left, both ways round
+        for side_by_side in [true, false] {
+            let (stopped, cancel) = (AtomicBool::new(false), AtomicBool::new(false));
+            let tell_apart = async {
+                let _running = Running(&stopped);
+                sleep(Duration::from_secs(1)).await;
+                cancel.store(true, SeqCst);
+                minutes().await;
+                Ok(one_turn())
+            };
+            let cancelled = || cancel.load(SeqCst);
+            let listen = || async { Ok("words") };
+            let (out, _) = both(listen, tell_apart, side_by_side, &cancelled, &|| true).await;
+            assert_eq!(out, Err(fly_asr::CANCELLED_MARKER.into()));
+            assert!(stopped.load(SeqCst));
+        }
+    }
+
+    /// A recording starts: the transcription stops after its batch, the
+    /// diarization sidecar is let finish before the run ends as paused.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_lets_the_diarization_sidecar_finish() {
+        let finished = AtomicBool::new(false);
+        let listen = || async {
+            sleep(Duration::from_secs(1)).await;
+            Err::<&str, _>(PAUSED_MARKER.to_string())
+        };
+        let tell_apart = async {
+            sleep(Duration::from_secs(40)).await;
+            finished.store(true, SeqCst);
+            // saved; its refinement waits too
+            Err(PAUSED_MARKER.to_string())
+        };
+        let (out, told) = both(listen, tell_apart, true, &|| false, &|| true).await;
+        assert_eq!(out, Err(PAUSED_MARKER.into()));
+        assert!(finished.load(SeqCst));
+        assert_eq!(told, ["paused"], "not diarizing: the files aren't done");
+
+        // a cloud transcription goes on past the diarization's pause
+        let heard = AtomicBool::new(false);
+        let listen = || async {
+            sleep(Duration::from_secs(5)).await;
+            heard.store(true, SeqCst);
+            Ok("words")
+        };
+        let tell_apart = async { Err(PAUSED_MARKER.to_string()) };
+        let (out, _) = both(listen, tell_apart, true, &|| false, &|| true).await;
+        assert_eq!(out, Err(PAUSED_MARKER.into()));
+        assert!(heard.load(SeqCst));
+    }
+
+    /// The recording ends before the sidecar does: the transcription picks up
+    /// at once, and the sidecar is neither waited for nor lost.
+    #[tokio::test(start_paused = true)]
+    async fn the_transcription_resumes_while_the_sidecar_still_runs() {
+        let t0 = tokio::time::Instant::now();
+        let recording = || (1.0..10.0).contains(&t0.elapsed().as_secs_f64());
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let listen = || async {
+            if started.fetch_add(1, SeqCst) == 0 {
+                sleep(Duration::from_secs(1)).await;
+                return Err(PAUSED_MARKER.to_string());
+            }
+            sleep(Duration::from_secs(20)).await;
+            assert!(t0.elapsed() < Duration::from_secs(32));
+            Ok("words")
+        };
+        let tell_apart = async {
+            sleep(Duration::from_secs(40)).await;
+            Ok(one_turn())
+        };
+        let (out, told) = both(listen, tell_apart, true, &|| false, &recording).await;
+        assert_eq!(out, Ok(("words", one_turn())));
+        assert_eq!(started.load(SeqCst), 2);
+        assert_eq!(told, ["paused", "diarizing"]);
+        assert!(t0.elapsed() < Duration::from_secs(41), "side by side");
+    }
+
+    #[test]
+    fn only_a_cpu_decoder_keeps_the_machine_to_itself() {
+        let kind = |engine: Box<dyn TranscriptionEngine>, label| {
+            GuardedAsr::chain(vec![AsrTier {
+                engine,
+                label,
+                gpu_model_id: None,
+            }])
+            .tier_kind()
+        };
+        assert_eq!(kind(Box::new(FixedLocal), None), TierKind::Cpu);
+        let vulkan = kind(Box::new(FixedLocal), Some("whisper.cpp-vulkan"));
+        assert_eq!(vulkan, TierKind::Gpu);
+        assert_eq!(kind(Box::new(RejectingCloud), None), TierKind::Cloud);
+    }
+
     /// On the real batch loop and its checkpoints: decodes until `left` runs
     /// out, then fails.
     struct Batches {
@@ -2077,6 +2433,54 @@ mod tests {
         assert!(!pinned());
         pin_failed_gpu(&state, &asr, Some(&PAUSED_MARKER.to_string()));
         assert!(pinned());
+    }
+
+    /// A GPU that hung and handed over, then the diarization beside it fails:
+    /// the run ends before the transcription does, and still remembers the GPU.
+    #[tokio::test]
+    async fn a_gpu_failure_outlives_a_failed_diarization() {
+        struct Endless;
+        #[async_trait::async_trait]
+        impl TranscriptionEngine for Endless {
+            fn id(&self) -> &'static str {
+                "whisper.cpp"
+            }
+            fn is_local(&self) -> bool {
+                true
+            }
+            async fn transcribe(
+                &self,
+                _: &Path,
+                _: &TranscribeOptions,
+            ) -> fly_asr::Result<RawTranscript> {
+                std::future::pending().await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = std::sync::Arc::new(fly_secrets::MemorySecretStore::default());
+        let state = AppState::init_with(dir.path().to_path_buf(), secrets).unwrap();
+        let asr = GuardedAsr::chain(vec![
+            tier(Box::new(FailingLocalGpu), None, Some("Card|m")),
+            tier(Box::new(Endless), None, None),
+        ]);
+        let opts = TranscribeOptions::default();
+        let (wav, quiet) = (Path::new("unused.wav"), |_: String| {});
+        let no = || false;
+        let listen = || {
+            let run = asr.transcribe(wav, &opts, &quiet, &|_, _| {}, &no, &no);
+            and_judge_gpus(&state, &asr, run)
+        };
+        let diarize = async {
+            sleep(Duration::from_millis(50)).await;
+            Err("diarization crashed".to_string())
+        };
+        let ended = transcribe_and_diarize(listen, diarize, true, &no, &no, &|| {}, &|| {});
+        assert_eq!(ended.await.unwrap_err(), "diarization crashed");
+        let stored = state.storage.lock().unwrap().get_setting(gpu::FAILURES_KEY);
+        let failed: std::collections::BTreeMap<String, gpu::Failure> =
+            serde_json::from_str(&stored.unwrap().unwrap()).unwrap();
+        assert_eq!(failed["Card|m"].finished_on, gpu::CPU);
+        assert_eq!(failed["Card|m"].in_a_row, 1);
     }
 
     /// Asks whether to stop, like every engine does before each batch, and

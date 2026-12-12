@@ -84,6 +84,8 @@ libc = "0.2"
 fly-audio = { workspace = true, features = ["testtone"] }
 tempfile = "3"
 async-trait.workspace = true
+# a paused clock for the pipeline's timing tests
+tokio = { workspace = true, features = ["test-util"] }
 # state.rs builds a v2-era library file to launch against
 rusqlite.workspace = true
 

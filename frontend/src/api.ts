@@ -156,6 +156,8 @@ export const api = {
    *  playback mix (on Play); without it, opening a note never does work. */
   preparePlayback: (meetingId: string, build: boolean) =>
     invoke<PlaybackSource | null>("prepare_playback", { meetingId, build }),
+  /** Play a recording in the system's own player (the same file). */
+  openPlayback: (meetingId: string) => invoke<void>("open_playback", { meetingId }),
   /** Settings › Storage: sizes by kind plus the compression job's status. */
   storageReport: () => invoke<StorageReport>("storage_report"),
   /** The one-time "recordings compressed" notice was seen. */

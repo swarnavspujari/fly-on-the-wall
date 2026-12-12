@@ -91,8 +91,7 @@ impl WhisperCppEngine {
         let out_base =
             std::env::temp_dir().join(format!("flyonthewall-whisper-{}", uuid::Uuid::new_v4()));
         let wav_path = PathBuf::from(format!("{}.wav", out_base.display()));
-        // also when the caller stops waiting
-        let _cleanup = RemoveOnDrop(&wav_path);
+        let _wav = crate::TempFile(wav_path.clone());
         fly_audio::mix::write_wav_mono_16(&wav_path, samples, rate)
             .map_err(|e| AsrError::Engine(format!("write chunk wav: {e}")))?;
 
@@ -179,14 +178,6 @@ impl WhisperCppEngine {
         let json = std::fs::read(&json_path)?;
         let _ = std::fs::remove_file(&json_path);
         parse_whisper_json(&json)
-    }
-}
-
-struct RemoveOnDrop<'a>(&'a Path);
-
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
     }
 }
 

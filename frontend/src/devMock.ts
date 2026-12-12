@@ -3093,6 +3093,8 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
     }
     case "live_status":
       return null;
+    case "open_playback":
+      return null;
     case "prepare_playback":
       if (mockFlag("fotwMockCompressed") === "1" && !args.build)
         return { path: null, needs_build: true };

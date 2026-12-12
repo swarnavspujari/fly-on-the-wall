@@ -12,6 +12,7 @@ use fly_asr::{AsrError, CancelFn, RawTranscript, TranscribeOptions, Transcriptio
 use super::rules::{self, Adapter};
 use super::{Choice, GpuDevice, GpuOff, GpuTier, OffCause, SpeedTest, Tests};
 use crate::models;
+use crate::pipeline::until;
 use crate::scheduler::recording_active;
 use crate::state::AppState;
 
@@ -146,19 +147,13 @@ async fn reinstall(
     models::ensure(on_model, &state.data_dir, super::VULKAN_TOOL_ID).await
 }
 
-async fn until(stop: &(dyn Fn() -> bool + Sync)) {
-    while !stop() {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 /// Ask the Vulkan whisper-cli itself, so names and indices are exactly what a
 /// run will see. It has no list option, but it lists the devices before it
 /// reads the model, so a model it can't read makes it print the list and stop.
 async fn list(
     exe: &Path,
     timeout: Duration,
-    give_up: &(dyn Fn() -> bool + Sync),
+    give_up: CancelFn<'_>,
 ) -> Result<Vec<ListedDevice>, Unlisted> {
     let unreadable = std::env::temp_dir().join(format!(
         "flyonthewall-gpu-list-{}-{}.bin",
@@ -175,7 +170,7 @@ async fn run_list(
     exe: &Path,
     unreadable: &Path,
     timeout: Duration,
-    give_up: &(dyn Fn() -> bool + Sync),
+    give_up: CancelFn<'_>,
 ) -> Result<Vec<ListedDevice>, Unlisted> {
     let sp = fly_sidecar::prepare(&[unreadable]).map_err(Unlisted::Other)?;
     let mut cmd = tokio::process::Command::new(exe);

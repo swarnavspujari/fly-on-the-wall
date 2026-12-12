@@ -238,7 +238,8 @@ pub struct RecordingRef {
     /// and as the playback fallback for recordings made before `playback_path`.
     pub mixed_path: Option<String>,
     /// Full-quality playback mix (mic + system at native rate). Absent on
-    /// recordings made before it existed — players must fall back.
+    /// recordings made before it existed, and on two-channel ones now that it
+    /// is built on demand.
     #[serde(default)]
     pub playback_path: Option<String>,
     pub duration_ms: u64,
