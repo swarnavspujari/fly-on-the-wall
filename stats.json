@@ -1,16 +1,16 @@
 {
-  "updated": "2026-12-31T14:42:34.649Z",
-  "totalDownloads": 818,
+  "updated": "2027-01-01T15:07:36.399Z",
+  "totalDownloads": 821,
   "estimatedInstalls": 151,
   "perPlatform": {
-    "windows": 272,
+    "windows": 273,
     "macos": 201,
-    "linux": 345
+    "linux": 347
   },
   "updateChecks": 673,
   "latestRelease": {
     "tag": "v2.6.1",
-    "downloads": 52
+    "downloads": 54
   },
   "note": "totalDownloads = installer downloads across all releases (includes auto-updater re-downloads); estimatedInstalls = per-flavor max across releases, a conservative unique-install floor."
 }
